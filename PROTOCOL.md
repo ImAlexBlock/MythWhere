@@ -551,6 +551,7 @@ PANC: payload+0（频道）!= 本机频道(this+11) 或 payload+4 == 本机 IP �
       否则 SendFightChannel(payload+4 = 对端教师 IP) TFNC；若已定频道(this+12) 则停
            否则清 50ms 定时器、重选频道、重发 PANC
 KACA: 已定频道（this+12 != 0）→ SendAnswerAccessible(payload+0 = 学生 IP)  WACA
+      未定频道 → 忽略
 OONC: autoConnect==0 / payload+0 == 本机IP / (payload+8 & this+15)==0
       / payload+12 < 本机序号 → 忽略；否则 ReportOnlyOneFailedEvent()
 NCTC: ReportConnectCanceledEvent(payload+0 = clientId(6), payload+6 = 学生地址)

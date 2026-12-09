@@ -245,3 +245,66 @@ def test_student_records_a_rejection_without_dropping_the_channel():
                ("10.0.0.1", 4705))
     assert student.rejected == [(_u32("10.0.0.1"), 3, 9)]
     assert list(student.channels) == [6]
+
+
+def test_teacher_answers_kaca_only_after_settling_on_a_channel():
+    # 0x1000585C: `cmp dword ptr [esi+30h], 0` gates the WACA reply on this+12.
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    sink: list = []
+    layer.attach_sink(lambda frame, target: sink.append((frame, target)))
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T")
+    teacher.start(now=0.0)
+
+    ask = build_packet(Magic.KACA, TransactionGuid.FIND_TEACHER,
+                       encode(Magic.KACA, studentIp=_u32("10.0.0.2")))
+    sink.clear()
+    layer.feed(ask, ("10.0.0.2", 4705))
+    assert sink == []  # still applying for a channel
+
+    teacher._decided = True
+    layer.feed(ask, ("10.0.0.2", 4705))
+    assert _sent_names(layer, sink) == ["WACA"]
+
+
+def test_teacher_reports_oonc_only_for_a_fresh_conflict():
+    # 0x10005905: require auto-connect mode, a foreign address, a non-zero
+    # interval mask, and a sequence that is not stale.
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    layer.attach_sink(lambda frame, target: None)
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T",
+                              auto_connect=True, interval=5)
+    teacher.start(now=0.0)
+    teacher._sequence = 10
+
+    def send(sequence: int, interval: int = 5, ip: str = "10.0.0.9") -> None:
+        layer.feed(build_packet(Magic.OONC, TransactionGuid.FIND_TEACHER,
+                                encode(Magic.OONC, teacherIp=_u32(ip),
+                                       channel=3, interval=interval,
+                                       sequence=sequence)),
+                   (ip, 4705))
+
+    send(5)   # stale
+    assert teacher.only_one_failed == []
+    send(20, interval=2)   # mask misses
+    assert teacher.only_one_failed == []
+    send(20, ip="10.0.0.1")   # our own echo
+    assert teacher.only_one_failed == []
+    send(20)   # a real conflict
+    assert teacher.only_one_failed == [(_u32("10.0.0.9"), 20)]
+
+
+def test_teacher_reports_nctc_without_dropping_the_channel():
+    # 0x100058EE: ReportConnectCanceledEvent(payload+0, payload+6).
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    layer.attach_sink(lambda frame, target: None)
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T")
+    teacher.start(now=0.0)
+    channel = teacher.channel
+
+    layer.feed(build_packet(Magic.NCTC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.NCTC, clientId=(7, 9),
+                                   studentIp=_u32("10.0.0.2"))),
+               ("10.0.0.2", 4705))
+    assert len(teacher.cancelled) == 1
+    assert teacher.cancelled[0][1] == _u32("10.0.0.2")
+    assert teacher.channel == channel

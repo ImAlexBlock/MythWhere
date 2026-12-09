@@ -166,6 +166,9 @@ class TeacherEndpoint:
     #: Native ``this+12``: set once the teacher has settled on a channel, which
     #: makes it ignore further PANC/TFNC fights.
     _decided: bool = False
+    #: Reported OONC conflicts and NCTC cancellations (native event callbacks).
+    only_one_failed: list[tuple[int, int]] = field(default_factory=list)
+    cancelled: list[tuple[tuple[int, int], int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.layer.transactions.register(self)
@@ -234,6 +237,10 @@ class TeacherEndpoint:
     # -- TransactionHandler -------------------------------------------------
     def on_receive(self, packet: Packet, source: tuple[str, int]) -> None:
         if packet.magic == Magic.KACA:
+            # 0x1000585C: answer only after a channel has been settled on
+            # (this+12 != 0).
+            if not self._decided:
+                return
             body = decode(Magic.KACA, packet.payload)
             self.send_answer_accessible(body["studentIp"])
         elif packet.magic == Magic.PANC:
@@ -246,6 +253,24 @@ class TeacherEndpoint:
             if self._decided:
                 return
             self._restart_apply()
+        elif packet.magic == Magic.OONC:
+            # 0x10005905: ignore unless we are in auto-connect mode, the
+            # sender is not us, the interval flag intersects, and the peer's
+            # sequence is not stale.
+            if not self.auto_connect:
+                return
+            body = decode(Magic.OONC, packet.payload)
+            if body["teacherIp"] == self._ip:
+                return
+            if (body["interval"] & self.interval) == 0:
+                return
+            if body["sequence"] < self._sequence:
+                return
+            self.only_one_failed.append((body["teacherIp"], body["sequence"]))
+        elif packet.magic == Magic.NCTC:
+            # 0x100058EE: report only; the client id and channel are passed on.
+            body = decode(Magic.NCTC, packet.payload)
+            self.cancelled.append((body["clientId"], body["studentIp"]))
         elif packet.magic == Magic.TFNC:
             # 0x10005876: the rival fought us. Yield by re-applying unless we
             # already settled on a channel or this is our own echo.
