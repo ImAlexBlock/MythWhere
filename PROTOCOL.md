@@ -638,6 +638,48 @@ sequenceDiagram
 
 ---
 
+## 5.9 学生端客户端 demo
+
+`python -m mythware_proto.client` 是一个能连真实教师的学生端。它按原生顺序工作：
+
+```
+学生                                       教师
+  |  (组播 224.50.50.42:4705)               |
+  |<------------ NANC 频道号/教师名/成员表 ---|
+  |------------- KACA 学生地址 ------------->|
+  |<------------ WACA 频道号 ----------------|
+  |<------------ LPNT tagTNAIL_CONTEXT ------|   请求截图
+  |------------- TRNT{sequence, policy} ---->|
+  |------------- LANT 分片 x n ------------->|   每片 1024B，末片取余
+  |------------- DENT ----------------------->|
+  |<------------ SRNT 缺失块表 --------------|   只补发缺的
+  |------------- LANT 补发 + DENT ----------->|
+  |<------------ DMOC 动作 -------------------|   关机/重启/锁屏/改名…
+```
+
+**能做到**：
+
+| 能力 | 依据 |
+|---|---|
+| 教师发现 | `StudentEndpoint`，`0x10006180`/`0x10006520` |
+| 持续上传固定画面 | `ThumbnailUploader`，`0x100049a0` 收 LPNT/SRNT、`0x100046c0` 发 LANT |
+| 解码所有下发命令 | `actions.py`，`sub_44A490` 的 26 个 case |
+| 日志/弹窗/文件/策略 | `DMOC`/`NMCF`/`DMCP`/`QRNR`/`FNXT` 逐字段解码 |
+| 详细帧日志 | `--verbose` 打印每个帧的 magic、事务 GUID、载荷长度 |
+
+**做不到**：教师的**屏幕广播**。它不是会话层报文，而是 `LibProjector.dll` 里
+`IScreenBroadcastPassive::CreateInstance`（`StudentMain!sub_43E330` 调用）建立的
+独立 H264-over-UDP 流，载荷是 H264 码流。`client.py` 只把会话层里宣告广播的帧
+（`NACC`/`NAPR`）记为一行警告，不解码、不显示。
+
+`DMOC` 的动作码是**不透明块**：载荷 `+0 timeout`、`+4 sequence`、`+8 dataLength`、
+`+12 data`，`data+0` 才是动作码。文本位置因动作而异（`0x05` 在 `+4`，
+`0x02`/`0x13`/`0x14` 在 `+16`），`actions.Action.text_offset` 记录了这个差异。
+
+`DMOC`/`DMCL`/`DMCQ`/`KCLB`/`KLBQ`/`FNXT` 由 **包处理器**按 magic 分发
+（`CPacketHandlerManager`，`sub_10004BC0`），不经过事务表；只注册事务的客户端
+收不到它们。
+
 ## 6. 配置存储（`Feature.dat`）
 
 - **算法**：单 DES / ECB / 无填充（`Celc_des`，`StudentMain.exe!sub_4EE240`；密钥由 `sub_4134D0` 计算）
@@ -713,16 +755,23 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 | `session.py` | 事务表、包处理器表、`CTimeoutHeap` 等价物、通信层、UDP 传输 |
 | `endpoints.py` | `TeacherEndpoint` / `StudentEndpoint`，发现流程的可运行移植 |
 | `demo.py` | 真实 socket 上的教师 + 学生演示 |
+| `actions.py` | `DMOC` 动作码表（`sub_44A490` 的 26 个 case）+ `CommandBlock` 解码 |
+| `client.py` | 学生端 CLI：发现教师、上传固定画面、记录并解码所有下发内容 |
 | `config.py` | 纯 Python DES、`Feature.dat` 读写 |
 
 验证：
 
 ```
 $ .venv/bin/python -m pytest mythware_proto/tests -q
-89 passed
+112 passed
 $ .venv/bin/python -m mythware_proto.demo both 3
 [teacher] channel=41
 [student] channels=[41] arrived=[(16777343, 41)]
+$ .venv/bin/python -m mythware_proto.client --peer-ip 127.0.0.1 --peer-port 4742
+[   event] teacher accepted us on channel 41 (127.0.0.1:4742)
+[  action] Shutdown: power the machine off (timeout=20000ms seq=1
+           args=0x0000001E, 0x00000000, 0x00000000 text='下课前关机')
+[    warn] Shutdown suppressed (pass --allow-actions to run destructive actions)
 ```
 
 覆盖点：默认发现目标是组播组 `224.50.50.42:4705`（且与 `sub_5160F0` 的兜底常量、`Feature.dat` 的 `ComlayerAddress` 三方一致）、DES 对照 FIPS 向量、`Feature.dat` 真实解密与再加密、帧头逐字节布局、全部 78 种报文的定长/往返、原生"声明长度 > 写入长度"的补齐行为、分发优先级（事务 → 包处理器）、自发包丢弃与超长包截断、尾部冗余字节容忍、`CTimeoutHeap` 到期顺序、教师/学生发现握手、`FNXT` 退出、TFNC 抢频道、autoConnect 模式的 OONC/CANC 分支、频道超时清理，以及逐条对照构造器核对的字段语义（`TRMC`/`TRMQ` 的发送方地址、`PSCF`/`MTCF` 的空载荷、`TRNR` 的 result/nameLength 顺序、`QRNR` 的 sequence、`NCTC` 的学生地址、`QRIP`/`QRIW` 的 id、`SCKB` 的目标地址、`LPNT` 的上下文顺序、`ATSP`/`TRIP`/`TRIW`/`VECF`/`TSCF` 的 senderIp 打头）。

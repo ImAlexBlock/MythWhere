@@ -45,8 +45,10 @@ from .endpoints import (
     StudentEndpoint,
     TeacherEndpoint,
     ChannelRecord,
+    ThumbnailUploader,
     BROADCAST,
 )
+from .actions import ACTIONS, Action, CommandBlock, describe
 from .config import (
     DES_KEY,
     decrypt_blob,
@@ -89,7 +91,12 @@ __all__ = [
     "StudentEndpoint",
     "TeacherEndpoint",
     "ChannelRecord",
+    "ThumbnailUploader",
     "BROADCAST",
+    "ACTIONS",
+    "Action",
+    "CommandBlock",
+    "describe",
     "DES_KEY",
     "decrypt_blob",
     "encrypt_blob",

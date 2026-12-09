@@ -340,3 +340,173 @@ class TeacherEndpoint:
         elif token == TOKEN_ONLY_ONE:
             self.send_announce_only_one()
             self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ONLY_ONE)
+
+
+# ---------------------------------------------------------------------------
+# thumbnail upload (CPassiveThumbnailTransaction)
+# ---------------------------------------------------------------------------
+
+#: ``0x100046c0`` refuses a frame larger than 0x4B000 bytes.
+THUMBNAIL_MAX_BYTES = 0x4B000
+
+#: ``0x100046c0`` slices the image into 1024-byte fragments.
+THUMBNAIL_FRAGMENT = 1024
+
+THUMBNAIL = TransactionGuid.THUMBNAIL
+
+#: Timeout tokens of CPassiveThumbnailTransaction::OnTimeout.
+TOKEN_THUMBNAIL_END = 0
+TOKEN_THUMBNAIL_REFRESH = 1
+
+#: ``0x10004900`` re-arms 3000 ms after a fragment burst.
+THUMBNAIL_END_MS = 3000
+
+
+@dataclass
+class ThumbnailUploader:
+    """``CPassiveThumbnailTransaction``: push one frame to the teacher.
+
+    The teacher sends ``LPNT`` with a policy context; the student answers
+    ``TRNT{sequence, policy}`` and, whenever a new sequence arrives, uploads
+    the current frame as ``LANT`` fragments followed by ``DENT``. The teacher
+    then asks for the missing fragments with ``SRNT`` and the student re-sends
+    them.
+
+    ``frame_provider`` is called on every refresh and must return the raw
+    bytes to upload; returning ``None`` means "no frame yet", which makes the
+    transaction schedule the policy-interval retry instead.
+    """
+
+    layer: CommunicationLayer
+    local_ip: str
+    frame_provider: "Callable[[], bytes | None]"
+    policy: int = 0
+    sequence: int = 0
+    _frame: bytes = b""
+    _sent_sequence: int = -1
+    _policy_sequence: int = -1
+    _refresh_ms: int = 1000
+    #: Address of the teacher that sent the first LPNT; replies go there.
+    _teacher_ip: int = 0
+    #: LANT bursts sent (one per uploaded frame), for the demo log.
+    uploaded: int = 0
+    resends: int = 0
+
+    def __post_init__(self) -> None:
+        self._ip = _ip_to_u32(self.local_ip)
+        self.layer.transactions.register(self)
+
+    transaction = THUMBNAIL
+
+    # -- TransactionHandler -------------------------------------------------
+    def on_receive(self, packet: Packet, source: tuple[str, int]) -> None:
+        if packet.magic == Magic.LPNT:
+            # The native code reads the peer from its own member record; a
+            # standalone client learns it from the request's source.
+            if not self._teacher_ip:
+                self._teacher_ip = _ip_to_u32(source[0])
+            body = decode(Magic.LPNT, packet.payload)
+            self._on_policy(body)
+        elif packet.magic == Magic.SRNT:
+            self._on_ack(decode(Magic.SRNT, packet.payload))
+
+    def on_timeout(self, token: int) -> None:
+        if token == TOKEN_THUMBNAIL_END:
+            self.send_end()
+            self.layer.timers.schedule(THUMBNAIL_END_MS / 1000, self,
+                                       TOKEN_THUMBNAIL_END)
+        elif token == TOKEN_THUMBNAIL_REFRESH:
+            self.refresh()
+
+    # -- policy -------------------------------------------------------------
+    def _on_policy(self, body: dict[str, object]) -> None:
+        # 0x100049a0: LPNT carries the tagTNAIL_CONTEXT words. context1 is the
+        # sequence, context5 is the policy dword; a repeat of the same
+        # sequence only re-sends the reply.
+        sequence = int(body["context1"])
+        policy = int(body["context5"])
+        if sequence == self._policy_sequence:
+            self.send_policy_reply()
+            return
+        self._policy_sequence = sequence
+        self.sequence = sequence
+        self.policy = policy
+        self.send_policy_reply()
+        self.refresh()
+
+    def send_policy_reply(self) -> None:
+        self.layer.send(build_packet(
+            Magic.TRNT, THUMBNAIL,
+            encode(Magic.TRNT, sequence=self.sequence, policy=self.policy)),
+            self._teacher_target())
+
+    def _teacher_target(self) -> tuple[str, int]:
+        return self.layer.target(_u32_to_ip(self._teacher_ip))
+
+    # -- upload -------------------------------------------------------------
+    def refresh(self) -> None:
+        """Re-read the frame and upload it if it changed."""
+        frame = self.frame_provider()
+        if not frame:
+            # 0x100046c0's "no frame" branch: retry after the policy interval.
+            self.layer.timers.schedule(self._refresh_ms / 1000, self,
+                                       TOKEN_THUMBNAIL_REFRESH)
+            return
+        if len(frame) > THUMBNAIL_MAX_BYTES:
+            raise ValueError(
+                f"frame is {len(frame)} bytes, the native cap is {THUMBNAIL_MAX_BYTES}")
+        self._frame = frame
+        self._sent_sequence += 1
+        self.send_fragments(range(self._fragment_count()))
+
+    def _fragment_count(self) -> int:
+        return (len(self._frame) + THUMBNAIL_FRAGMENT - 1) // THUMBNAIL_FRAGMENT
+
+    def send_fragments(self, indexes) -> None:
+        total = len(self._frame)
+        count = self._fragment_count()
+        for index in indexes:
+            if index >= count:
+                continue
+            offset = index * THUMBNAIL_FRAGMENT
+            chunk = self._frame[offset:offset + THUMBNAIL_FRAGMENT]
+            self.layer.send(build_packet(
+                Magic.LANT, THUMBNAIL,
+                encode(Magic.LANT, sequence=self._sent_sequence,
+                       frameNumber=self.uploaded, totalSize=total,
+                       offset=offset, fragmentLength=len(chunk), data=chunk)),
+                self._teacher_target())
+        self.uploaded += 1
+        self.send_end()
+
+    def send_end(self) -> None:
+        self.layer.send(build_packet(
+            Magic.DENT, THUMBNAIL,
+            encode(Magic.DENT, sequence=self._sent_sequence,
+                   frameNumber=self.uploaded, totalSize=len(self._frame))),
+            self._teacher_target())
+
+    def _on_ack(self, body: dict[str, object]) -> None:
+        # 0x100049a0: SRNT carries the indexes of fragments the teacher is
+        # still missing; blockCount == -1 means it received none of them.
+        if int(body["sequence"]) != self._sent_sequence:
+            return
+        status = int(body["status"])
+        if status:
+            # +4 == 1: everything arrived, wait for the next refresh.
+            self.layer.timers.schedule(self._refresh_ms / 1000, self,
+                                       TOKEN_THUMBNAIL_REFRESH)
+            return
+        count = int(body["blockCount"])
+        if count < 0:
+            missing = range(self._fragment_count())
+        else:
+            missing = [int(b) for b in body["blocks"]]
+        if not missing:
+            self.layer.timers.schedule(self._refresh_ms / 1000, self,
+                                       TOKEN_THUMBNAIL_REFRESH)
+            return
+        self.resends += 1
+        self.send_fragments(missing)
+        self.layer.timers.schedule(THUMBNAIL_END_MS / 1000, self,
+                                   TOKEN_THUMBNAIL_END)
