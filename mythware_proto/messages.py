@@ -35,7 +35,7 @@ from __future__ import annotations
 import struct
 import uuid
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .codec import CLIENT_ID_SIZE, ClientId, Reader, Writer
 from .constants import Magic, ProtocolError
@@ -57,11 +57,11 @@ class MessageSpec:
     fields: tuple[Field, ...] = ()
     #: declared payload length for fixed-size messages
     fixed_length: int | None = None
-    #: bytes actually handed to the socket when it differs from the declared
-    #: length (SendAnnounceAutoConnect declares 84 but sends 112)
-    wire_length: int | None = None
     #: bytes the builder declares but does not write (variable-size messages)
     trailing_pad: int = 0
+    #: extra bytes the *datagram* carries beyond ``length + 28`` (CANC's
+    #: 0x10005c60 declares 84 but the socket send is 112 bytes in total).
+    datagram_slack: int = 0
     note: str = ""
     #: key into _CUSTOM for messages the declarative encoder cannot express
     custom: str | None = None
@@ -79,13 +79,12 @@ MESSAGE_SPECS: dict[Magic, MessageSpec] = {}
 
 def _spec(magic: Magic, name: str, fields: Sequence[Field] = (),
           length: int | None = None, pad: int = 0, note: str = "",
-          custom: str | None = None, wire: int | None = None) -> MessageSpec:
+          custom: str | None = None, slack: int = 0) -> MessageSpec:
     if magic in MESSAGE_SPECS:
         raise RuntimeError(f"duplicate spec for {magic.name}")
     spec = MessageSpec(magic=magic, name=name, fields=tuple(fields),
                        fixed_length=length, trailing_pad=pad, note=note,
-                       custom=custom,
-                       wire_length=wire if wire is not None else length)
+                       custom=custom, datagram_slack=slack)
     MESSAGE_SPECS[magic] = spec
     return spec
 
@@ -101,7 +100,8 @@ _spec(Magic.PANC, "ApplyChannel", [
 
 #: NANC packs three values into one dword; see `_pack_announce_channel`.
 _spec(Magic.NANC, "AnnounceChannel", [
-    F("flags", "u32", 0, "byte0=channel, byte1=memberCount, bit16=locked, bits17+=nameChars"),
+    # payload+0 is the packed dword, rebuilt from channel/memberCount/locked/
+    # nameChars; it is not an input, so it is not a field.
     F("teacherIp", "u32", 4, "this+10 = local IP; students unicast KACA here"),
     F("teacherName", "wstr", 8),
     F("members", "clientid[]:memberCount", None,
@@ -117,14 +117,14 @@ _spec(Magic.OONC, "AnnounceOnlyOne", [
 ], length=16, note="SendAnnounceOnlyOne @0x10005b80")
 
 _spec(Magic.CANC, "AnnounceAutoConnect", [
-    F("flags", "u32", 0, "byte0 = channel, bit16 = locked (cleared), bits17+ = nameChars"),
+    # payload+0 is derived from channel/nameChars; see the NANC note.
     F("teacherIp", "u32", 4, "this+10 = local IP; students unicast KACA here"),
     F("interval", "u32", 8, "this+15 (announce interval, ms/1000)"),
     F("autoConnect", "u32", 12, "always 1"),
     F("teacherName", "wstr_fixed:34", 16),
-], length=84, wire=112,
-      note="SendAnnounceAutoConnect @0x10005c60: declares 84, sends 112 "
-           "(0x10005d5c `push 70h`)",
+], length=84,
+      note="SendAnnounceAutoConnect @0x10005c60: header.length = 0x54 (84), "
+           "socket send = 0x70 (112) total, i.e. 28-byte header + 84-byte payload",
       custom="announce_auto_connect")
 
 _spec(Magic.KACA, "AskAccessible", [
@@ -279,7 +279,8 @@ _spec(Magic.TSCF, "CollectState", [
 #: ``+4`` selects the SRNT form; see `_encode_thumbnail_ack`.
 SRNT_MISSING = 0   # +4=0, +8=count, u16 array from +12   (declared 14+2n)
 SRNT_COMPLETE = 1  # +4=1, +8=0, no array                  (declared 14)
-SRNT_STALE = 0     # +4=0, +8=-1, no array                 (declared 14)
+# The stale form shares +4=0 with MISSING and is selected by `stale`, because
+# only +8 distinguishes them (-1 vs a count).
 
 _spec(Magic.SRNT, "ThumbnailAck", [
     F("sequence", "u32", 0),
@@ -769,6 +770,10 @@ def _encode_announce_channel(v: dict[str, object]) -> bytes:
     if v.get("locked"):
         flags |= 1 << 16
     flags |= chars << 17
+    if "flags" in v and int(v["flags"]) != flags:
+        raise ProtocolError(
+            f"AnnounceChannel: flags=0x{int(v['flags']):08X} disagrees with the "
+            f"derived 0x{flags:08X} (channel/memberCount/locked/nameChars)")
     w = Writer()
     w.u32(flags).u32(int(v.get("teacherIp", 0))).raw(raw + b"\0\0")
     for m in members:
@@ -781,28 +786,43 @@ def _encode_announce_channel(v: dict[str, object]) -> bytes:
 #: 112 bytes (0x10005d5c: `push 70h`). The extra 28 bytes carry whatever the
 #: name's NUL terminator and the following object bytes happen to be, so the
 #: bytes past +84 are written as zero here rather than truncated away.
-CANC_WIRE_LENGTH = 112
+#: CANC's declared payload (0x10005d50 writes 0x54 to header.length).
+CANC_PAYLOAD = 84
+#: Bytes left for the UTF-16 name and its NUL after the four leading dwords.
+CANC_NAME_SPACE = CANC_PAYLOAD - 16
 
 
 def _encode_announce_auto_connect(v: dict[str, object]) -> bytes:
     """CFindTeacherTransaction::SendAnnounceAutoConnect @0x10005c60.
 
     Writes ``flags`` (bit17+ = name chars), the teacher address, the interval,
-    1, then the name at payload+16. Declares 84 but sends 112.
+    1, then the name at payload+16 and pads to the declared 84.
+
+    ``0x10005d50`` stores ``0x54`` in the header length and ``0x10005d5c``
+    pushes ``0x70`` to the socket send, so the datagram is 112 bytes total --
+    the 28-byte header plus the 84-byte payload. The name copy is an unbounded
+    do-while, so a name longer than 33 chars spills past the declared payload
+    into whatever follows it; the encoder rejects that instead of reproducing
+    the overrun.
     """
     name = str(v["teacherName"])
     raw = name.encode("utf-16-le", "surrogatepass")
     chars = len(raw) // 2
     flags = (int(v.get("channel", 0)) & 0xFF) | (chars << 17)
+    if "flags" in v and int(v["flags"]) != flags:
+        raise ProtocolError(
+            f"AnnounceAutoConnect: flags=0x{int(v['flags']):08X} disagrees with "
+            f"the derived 0x{flags:08X} (channel/nameChars)")
     body = raw + b"\0\0"
+    if len(body) > CANC_NAME_SPACE:
+        raise ProtocolError(
+            f"AnnounceAutoConnect: name needs {len(body)}B, "
+            f"declared payload leaves {CANC_NAME_SPACE}B")
     w = Writer()
     w.u32(flags).u32(int(v.get("teacherIp", 0))).u32(int(v.get("interval", 0)))
     w.u32(int(v.get("autoConnect", 1)))
     w.raw(body)
-    # The native copy is unbounded; a name of 33+ chars spills past the declared
-    # payload into the 28 slack bytes the builder still sends.
-    if len(w) < CANC_WIRE_LENGTH:
-        w.raw(b"\0" * (CANC_WIRE_LENGTH - len(w)))
+    w.pad_to(CANC_PAYLOAD)
     return w.bytes()
 
 
@@ -933,6 +953,10 @@ def _encode_thumbnail_ack(v: dict[str, object]) -> bytes:
     status = int(v.get("status", SRNT_MISSING))
     if status == SRNT_COMPLETE:
         return struct.pack("<IIIH", int(v["sequence"]), 1, 0, 0)[:14]
+    if not blocks and not v.get("stale") and "blockCount" not in v:
+        # Nothing missing and no sequence mismatch: the native "all received"
+        # form. A +4=0/+8=0 payload is one it never emits.
+        return struct.pack("<IIIH", int(v["sequence"]), SRNT_COMPLETE, 0, 0)[:14]
     count = int(v.get("blockCount", -1 if not blocks and v.get("stale") else len(blocks)))
     w = Writer()
     w.u32(int(v["sequence"])).u32(status).i32(count)
@@ -955,9 +979,33 @@ def _decode_thumbnail_ack(payload: bytes) -> dict[str, object]:
 #: Names the custom codecs read that the declarative field table omits: the
 #: values NANC/CANC pack into their flags dword, and SRNT's ``stale`` sentinel.
 _CUSTOM_EXTRA: dict[str, frozenset[str]] = {
-    "thumbnail_ack": frozenset({"stale"}),
-    "announce_channel": frozenset({"channel", "locked", "memberCount"}),
-    "announce_auto_connect": frozenset({"channel"}),
+    # `flags` is a declared field but the codecs derive it; `nameChars`,
+    # `locked`, `channel` and `memberCount` are what it expands to, and they
+    # are what decode() returns, so they must be accepted back.
+    "thumbnail_ack": frozenset({"stale", "blockCount", "blocks"}),
+    "announce_channel": frozenset(
+        {"flags", "channel", "locked", "memberCount", "nameChars"}),
+    "announce_auto_connect": frozenset(
+        {"flags", "channel", "locked", "nameChars"}),
+    "block_ret": frozenset({"count", "bitmap"}),
+    "quiz_data_ret": frozenset({"count", "bitmap", "blockStart"}),
+}
+
+#: Declared payload length of a custom message, computed from its decoded
+#: body. Each is the formula the native builder stores into header.length;
+#: a longer datagram is trailing padding the native receive path ignores.
+_CUSTOM_LIMIT: dict[str, "Callable[[dict[str, object]], int | None]"] = {
+    # 0x10005a10: 11 + 2*chars + 6*members (one byte of padding).
+    "announce_channel": lambda d: (
+        11 + 2 * len(str(d.get("teacherName", ""))) + 6 * len(d.get("members") or ())),
+    # 0x10005d50 stores a fixed 84.
+    "announce_auto_connect": lambda d: CANC_PAYLOAD,
+    # 0x10003f30: 14 for the two arrayless forms, 14 + 2*n for the list form.
+    "thumbnail_ack": lambda d: 14 + 2 * max(int(d.get("blockCount") or 0), 0),
+    # 0x1000dfd0 / 0x1000eda0: 4*n + 20.
+    "block_ret": lambda d: 4 * max(int(d.get("count") or 0), 0) + 20,
+    # 0x100107f0: 4*n + 22.
+    "quiz_data_ret": lambda d: 4 * max(int(d.get("count") or 0), 0) + 22,
 }
 
 _CUSTOM: dict[str, tuple] = {
@@ -1021,10 +1069,9 @@ def decode(magic: int | Magic, payload: bytes) -> dict[str, object]:
         raise ProtocolError(f"unknown magic 0x{int(magic):08X}")
     if spec.custom is not None:
         out = _CUSTOM[spec.custom][1](payload)
-        # The declarative path enforces the declared length; custom codecs are
-        # variable-size, so only the trailing-slack rule applies.
-        limit = (spec.fixed_length + (spec.wire_length or 0) - (spec.fixed_length or 0)
-                 if spec.fixed_length is not None else None)
+        # Custom codecs are variable-size, so their declared length is computed
+        # from the decoded body; anything longer is padding or corruption.
+        limit = _CUSTOM_LIMIT[spec.custom](out)
         if limit is not None and len(payload) > limit:
             raise ProtocolError(
                 f"{spec.name}: payload {len(payload)}B, expected at most {limit}B")

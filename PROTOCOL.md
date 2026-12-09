@@ -147,16 +147,16 @@ if (len >= 0x1C && *(u32*)pkt == 0x424C434B /*KCLB*/
 | `+1` | `DMOC`（声明 `len+13`，写 `len+12`）、`KCLB`（`len+33` / `len+32`）、`LANT`（`len+21` / `len+20`） |
 | `+4` | `LDIP`/`LDIW`（`4n+12` / `4n+8`）、`TRKB`/`TRBQ`（`4n+20` / `4n+16`）、`TRDQ`（`4n+22` / `4n+18`） |
 | `+6` | `FNXT`（`6n+14` / `6n+8`） |
-| `+2` | `SRNT`（`14+2n` / `12+2n`）、`AAPR`（`2c+18`，其中 `2c` 是字符串字节数，另加 NUL） |
+| `+2` | `AAPR`（`2c+18`，其中 `2c` 是字符串字节数，另加 NUL） |
 
 ### 3.2 报文总表
 
 | magic | 值 | 字段数 | 载荷长度 | 自定义编解码 |
 |---|---|---|---|---|
 | `PANC` | `0x434e4150` | 2 | 8 | |
-| `NANC` | `0x434e414e` | 8 | 变长 | `announce_channel` |
+| `NANC` | `0x434e414e` | 3 | 变长 | `announce_channel` |
 | `OONC` | `0x434e4f4f` | 4 | 16 | |
-| `CANC` | `0x434e4143` | 8 | 84 | `announce_auto_connect` |
+| `CANC` | `0x434e4143` | 4 | 84 | `announce_auto_connect` |
 | `KACA` | `0x4143414b` | 1 | 4 | |
 | `WACA` | `0x41434157` | 2 | 8 | |
 | `TFNC` | `0x434e4654` | 1 | 4 | |
@@ -240,13 +240,14 @@ if (len >= 0x1C && *(u32*)pkt == 0x424C434B /*KCLB*/
 
 ```
 PANC   +0 channel  +4 teacherIp（this+10）                    8B
-NANC   +0 flags     +4 teacherIp     +8 teacherName(wstr)
+NANC   +0 flags(派生) +4 teacherIp     +8 teacherName(wstr)
        flags 的字节 0 = channel，字节 1 = memberCount，
        bit16 = locked，bit17 起 = nameChars
        members 紧跟名字的 NUL 之后，每个 6B
        声明 11+2c+6n，实际写 10+2c+6n
-CANC   +0 flags     +4 teacherIp     +8 interval     +12 autoConnect(=1)
-       +16 teacherName（NUL 结尾，无长度上限）             声明 84B / 实发 112B
+CANC   +0 flags(派生) +4 teacherIp     +8 interval     +12 autoConnect(=1)
+       +16 teacherName（NUL 结尾）       载荷 84B（header.length=0x54）
+       整报 112B = 28B 头 + 84B 载荷（0x10005d5c push 0x70）
        flags 的字节 0 = channel，bit16 恒为 0，bit17 起 = nameChars
 OONC   +0 teacherIp  +4 channel  +8 interval  +12 sequence     16B
 KACA   +0 studentIp                                            4B
@@ -682,6 +683,8 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 | 授权 | `TrailDays`（实测 30） |
 | 卸载追踪 | `UninstIdCount`、`UninstId0`… |
 
+`flags` 是**派生量**：编码器由 `channel`/`memberCount`/`locked`/`nameChars` 重建它，解码器会返回它。传入一个与派生值不符的 `flags` 会被拒绝，而不是静默丢弃。
+
 开关值为 `1` 表示启用、`0` 表示禁用；实测该版本禁用 `BatteryPower`、`ClassCloud`、`NetRepeat`、`ShareBoard`、`Wireless` 五项。注册表另有三个**不在** `Feature.dat` 里的键：`BroadcastMode`（见 §1.2）、`RefreshThumbnailTime` 与 `OfflineDuration`（`StudentMain!sub_4434A0` 读取后分别传给 `CPassiveThumbnailTransaction::SetThumbnailRefreshTime` 与 `sub_415900`）。
 
 `sub_415900`（`0x415900`）只接受 `[5000, 120000]` 毫秒：`if ((a2 - 5000) <= 0x1C138)`，超出范围时**静默忽略**并保留原值。
@@ -716,7 +719,7 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 ```
 $ .venv/bin/python -m pytest mythware_proto/tests -q
-76 passed
+89 passed
 $ .venv/bin/python -m mythware_proto.demo both 3
 [teacher] channel=41
 [student] channels=[41] arrived=[(16777343, 41)]

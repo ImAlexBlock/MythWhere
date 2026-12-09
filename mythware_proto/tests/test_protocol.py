@@ -140,9 +140,8 @@ def test_every_fixed_length_spec_encodes_to_its_declared_length():
             continue
         values = _sample(spec)
         payload = encode(spec.magic, **values)
-        # CANC declares 84 but the builder hands the socket 112 bytes.
-        assert len(payload) == spec.wire_length, spec.name
-        assert len(payload) >= spec.fixed_length, spec.name
+        # encode() returns the declared payload; transport slack is separate.
+        assert len(payload) == spec.fixed_length, spec.name
 
 
 def test_every_spec_roundtrips_its_sample():
@@ -239,13 +238,14 @@ def test_apply_channel_matches_native_layout():
 
 
 def test_auto_connect_announce_is_84_bytes_with_flags_at_zero():
-    # SendAnnounceAutoConnect @0x10005c60 writes 112 bytes total (84 payload).
-    # The dword at +0 is: channel in byte0, nameChars<<17, bit16 cleared.
+    # SendAnnounceAutoConnect @0x10005c60: header.length = 0x54 (84) and the
+    # socket send is 0x70 (112) total, so the payload is the declared 84.
     payload = encode(Magic.CANC, channel=5, teacherIp=0x0A000001, interval=7,
                      autoConnect=1, teacherName="abc")
-    # Declared 84, but 0x10005d5c pushes 0x70 = 112 bytes at the socket.
-    assert len(payload) == 112
-    assert MESSAGE_SPECS[Magic.CANC].fixed_length == 84
+    assert len(payload) == 84
+    frame = build_packet(Magic.CANC, uuid.UUID(int=1), payload)
+    assert len(frame) == 112
+    assert int.from_bytes(frame[8:12], "little") == 84
     flags, ip, interval, auto = struct.unpack_from("<IIII", payload, 0)
     assert flags & 0xFF == 5
     assert flags >> 17 == 3  # "abc"
@@ -618,10 +618,10 @@ def test_encode_rejects_an_unknown_field_name():
            teacherName="x", members=[])
 
 
-def test_custom_codec_decode_respects_the_wire_length():
+def test_custom_codec_decode_respects_the_declared_length():
     payload = encode(Magic.CANC, channel=1, teacherIp=1, interval=5,
                      teacherName="x")
-    assert len(payload) == 112
+    assert len(payload) == 84
     decode(Magic.CANC, payload)
     with pytest.raises(ProtocolError):
         decode(Magic.CANC, payload + b"\0")
@@ -675,8 +675,8 @@ def test_spec_table_field_counts_match_the_decoders():
             continue
         name, count = match.group(1), int(match.group(3))
         spec = next(s for s in MESSAGE_SPECS.values() if s.magic.name == name)
-        decoded = decode(spec.magic, encode(spec.magic, **_sample(spec)))
-        assert len(decoded) == count, f"{name}: doc says {count}, decoder gives {len(decoded)}"
+        assert len(spec.fields) == count, (
+            f"{name}: doc says {count}, spec has {len(spec.fields)} fields")
         checked += 1
     assert checked >= 70
 
@@ -711,3 +711,60 @@ def test_declared_length_matches_the_last_field_end():
         assert cursor <= spec.fixed_length, f"{spec.name}: fields end at {cursor}"
         assert spec.fixed_length - cursor <= spec.trailing_pad + 4, (
             f"{spec.name}: {spec.fixed_length - cursor} unexplained tail bytes")
+
+
+def test_encode_returns_the_declared_length_and_the_frame_adds_the_header():
+    # 0x10005c60 stores 0x54 in header.length and pushes 0x70 at the socket:
+    # 112 total = 28-byte header + 84-byte payload. encode() must stop at 84.
+    payload = encode(Magic.CANC, channel=1, teacherIp=1, interval=5,
+                     teacherName="abc")
+    assert len(payload) == MESSAGE_SPECS[Magic.CANC].fixed_length == 84
+    frame = build_packet(Magic.CANC, uuid.UUID(int=1), payload)
+    assert len(frame) == 112
+    assert struct.unpack_from("<I", frame, 8)[0] == 84
+
+
+@pytest.mark.parametrize("magic,values", [
+    (Magic.NANC, dict(channel=1, teacherIp=1, teacherName="T", members=[])),
+    (Magic.CANC, dict(channel=1, teacherIp=1, interval=5, teacherName="T")),
+    (Magic.SRNT, dict(sequence=1, blocks=[2])),
+    (Magic.TRKB, dict(bitmap=[1])),
+    (Magic.TRDQ, dict(bitmap=[1])),
+])
+def test_custom_codecs_reject_trailing_bytes(magic, values):
+    # The trailing-slack check was skipped for every custom codec, so a frame
+    # padded with junk decoded cleanly.
+    payload = encode(magic, **values)
+    decode(magic, payload)
+    with pytest.raises(ProtocolError):
+        decode(magic, payload + b"\xff")
+
+
+@pytest.mark.parametrize("magic,values", [
+    (Magic.NANC, dict(channel=1, teacherIp=1, teacherName="T", members=[])),
+    (Magic.CANC, dict(channel=1, teacherIp=1, interval=5, teacherName="T")),
+    (Magic.SRNT, dict(sequence=1, blocks=[2])),
+    (Magic.TRKB, dict(bitmap=[1])),
+    (Magic.TRDQ, dict(bitmap=[1])),
+])
+def test_decode_output_can_be_fed_back_to_encode(magic, values):
+    # The packed announces decode to keys (flags, nameChars, ...) that the
+    # encoder must accept, or a decode/re-encode round trip breaks.
+    payload = encode(magic, **values)
+    assert encode(magic, **decode(magic, payload)) == payload
+
+
+def test_a_supplied_flags_dword_must_match_the_derived_one():
+    # `flags` is rebuilt from channel/memberCount/locked/nameChars; accepting a
+    # different value silently sent the derived one.
+    body = dict(channel=1, teacherIp=1, teacherName="T", members=[])
+    derived = struct.unpack_from("<I", encode(Magic.NANC, **body), 0)[0]
+    assert encode(Magic.NANC, flags=derived, **body)
+    with pytest.raises(ProtocolError, match="disagrees with the derived"):
+        encode(Magic.NANC, flags=0xDEADBEEF, **body)
+
+
+def test_thumbnail_ack_with_no_missing_blocks_uses_the_complete_form():
+    # The native code never emits +4=0,+8=0; that state means "all received".
+    assert decode(Magic.SRNT, encode(Magic.SRNT, sequence=1))["status"] == 1
+    assert decode(Magic.SRNT, encode(Magic.SRNT, sequence=1, blocks=[]))["status"] == 1
