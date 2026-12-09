@@ -223,3 +223,25 @@ def test_teacher_yields_to_tfnc_until_it_has_decided():
                             encode(Magic.TFNC, teacherIp=_u32("10.0.0.9"))),
                ("10.0.0.9", 4705))
     assert sink == []
+
+
+def test_student_records_a_rejection_without_dropping_the_channel():
+    # 0x10006682: JRTC only reports (payload+0, +4, +8); the channel entry is
+    # left alone so a later announce can still update it.
+    layer = CommunicationLayer(local_ip="10.0.0.2", drop_self_sourced=False)
+    layer.attach_sink(lambda frame, target: None)
+    student = StudentEndpoint(layer, "10.0.0.2")
+
+    layer.feed(build_packet(Magic.NANC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.NANC, channel=6,
+                                   teacherIp=_u32("10.0.0.1"),
+                                   teacherName="Mr. T", members=[])),
+               ("10.0.0.1", 4705))
+    assert list(student.channels) == [6]
+
+    layer.feed(build_packet(Magic.JRTC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.JRTC, teacherIp=_u32("10.0.0.1"),
+                                   reason=3, value=9)),
+               ("10.0.0.1", 4705))
+    assert student.rejected == [(_u32("10.0.0.1"), 3, 9)]
+    assert list(student.channels) == [6]

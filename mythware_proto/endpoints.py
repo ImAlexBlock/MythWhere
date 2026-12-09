@@ -79,6 +79,7 @@ class StudentEndpoint:
     auto_connect: bool = False
     channels: dict[int, ChannelRecord] = field(default_factory=dict)
     arrived: list[tuple[int, int]] = field(default_factory=list)
+    rejected: list[tuple[int, int, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.layer.transactions.register(self)
@@ -103,6 +104,11 @@ class StudentEndpoint:
         elif packet.magic == Magic.TQNC:
             channel = decode(Magic.TQNC, packet.payload)["channel"]
             self.channels.pop(channel, None)
+        elif packet.magic == Magic.JRTC:
+            # 0x10006682: a rejection is reported, not acted on; the channel
+            # entry stays so a later NANC can still match it.
+            body = decode(Magic.JRTC, packet.payload)
+            self.rejected.append((body["teacherIp"], body["reason"], body["value"]))
 
     def on_timeout(self, token: int) -> None:
         # The passive side has a single 1000 ms channel-expiry scan.

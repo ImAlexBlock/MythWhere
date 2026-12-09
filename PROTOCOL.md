@@ -532,8 +532,9 @@ switch magic:
           HasChannel(flags & 0xFF) ? UpdateChannelLastAnnounce()
                                    : InsertChannel(); SendAskAccessible()
   CANC: if autoConnect: 同上（channel 同样取 flags 的字节 0）
-  WACA: ReportChannelArriveEvent(record.name, record.teacherIp, payload+4)
+  WACA: 仅当频道存在且尚未上报过时 ReportChannelArriveEvent(record.name, record.teacherIp, payload+4)
   TQNC: DeleteChannel(payload+0)
+  JRTC: ReportChannelRejectEvent(payload+0, payload+4, payload+8)——只上报，不删频道
   JRTC: ReportChannelRejectEvent(payload+0, payload+4, payload+8)
 ```
 
