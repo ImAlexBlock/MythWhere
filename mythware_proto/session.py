@@ -109,6 +109,9 @@ class _Timer:
     token: int = field(compare=False)
     handler: TransactionHandler = field(compare=False)
     kind: int = field(compare=False, default=0)
+    #: Set by :meth:`TimeoutHeap.cancel`; the entry is skipped on pop and
+    #: reclaimed by the next compaction.
+    cancelled: bool = field(compare=False, default=False)
 
 
 class TimeoutHeap:
@@ -128,22 +131,41 @@ class TimeoutHeap:
         return token
 
     def cancel(self, handler: TransactionHandler, token: int | None = None) -> None:
-        self._heap = [t for t in self._heap
-                      if not (t.handler is handler and (token is None or t.token == token))]
-        heapq.heapify(self._heap)
+        """Mark matching timers dead.
+
+        Cancelling used to rebuild and re-heapify the whole heap, which the
+        find-teacher fight path calls every 50 ms. Marking is a scan with no
+        reallocation; dead entries are skipped on pop and dropped in bulk once
+        they outnumber the live ones.
+        """
+        for timer in self._heap:
+            if timer.handler is handler and (token is None or timer.token == token):
+                timer.cancelled = True
 
     def pop_due(self, now: float | None = None) -> list[_Timer]:
         now = time.monotonic() if now is None else now
         due = []
         while self._heap and self._heap[0].deadline <= now:
-            due.append(heapq.heappop(self._heap))
+            timer = heapq.heappop(self._heap)
+            if not timer.cancelled:
+                due.append(timer)
         return due
+
+    def _compact(self) -> None:
+        live = [t for t in self._heap if not t.cancelled]
+        if len(live) * 2 <= len(self._heap):
+            self._heap = live
+            heapq.heapify(self._heap)
 
     def next_deadline(self) -> float | None:
         return self._heap[0].deadline if self._heap else None
 
     def __len__(self) -> int:
-        return len(self._heap)
+        """Number of live timers (dead entries are not counted)."""
+        live = sum(1 for t in self._heap if not t.cancelled)
+        if live * 2 <= len(self._heap):
+            self._compact()
+        return live
 
 
 # ---------------------------------------------------------------------------
@@ -217,9 +239,11 @@ class CommunicationLayer:
         if len(datagram) < HEADER_SIZE:
             self._stats["dropped"] += 1
             return False
+        # The native receive buffer is 1440 bytes, so a longer datagram is
+        # truncated by recvfrom rather than rejected. A real socket already
+        # hands us the truncated view; only the simulated path needs this.
         if len(datagram) > MAGIC_FILTER:
-            self._stats["dropped"] += 1
-            return False
+            datagram = datagram[:MAGIC_FILTER]
         magic, version, length, _ = struct.unpack_from("<III16s", datagram, 0)
         if version != 0x00010000 or len(datagram) < length + HEADER_SIZE:
             self._stats["dropped"] += 1

@@ -22,6 +22,7 @@ from mythware_proto import (
     CommunicationLayer,
     Magic,
     Packet,
+    TimeoutHeap,
     TransactionGuid,
     build_packet,
     decode,
@@ -194,3 +195,51 @@ def test_both_serialisation_paths_agree_on_the_version_field():
     packet = Packet(Magic.PANC, uuid.UUID(int=1), b"\x01\x02", version=0x00020000)
     assert packet.to_bytes() == CommunicationLayer.encode(packet)
     assert packet.to_bytes()[4:8] == b"\x00\x00\x02\x00"
+
+
+def test_oversized_datagrams_are_truncated_not_dropped():
+    # recvfrom into a 1440-byte buffer truncates; the frame is then validated
+    # against its declared length, so a small payload in a huge datagram still
+    # dispatches. The layer used to drop anything over MAGIC_FILTER outright.
+    from mythware_proto import MAGIC_FILTER
+
+    layer = CommunicationLayer(drop_self_sourced=False)
+    seen: list[int] = []
+
+    class Handler:
+        transaction = uuid.UUID(int=3)
+
+        def on_receive(self, packet, source) -> None:
+            seen.append(len(packet.payload))
+
+        def on_timeout(self, token: int) -> None:
+            pass
+
+    layer.transactions.register(Handler())
+    frame = build_packet(Magic.DMCL, uuid.UUID(int=3), bytes(100)) + bytes(1500)
+    assert len(frame) > MAGIC_FILTER
+    assert layer.feed(frame, ("10.0.0.9", 4705)) is True
+    assert seen == [100]
+
+
+def test_cancelled_timers_are_skipped_and_not_counted():
+    # cancel() marks entries instead of rebuilding the heap; a cancelled timer
+    # must never fire and must not inflate len().
+    class Handler:
+        def __init__(self) -> None:
+            self.fired: list[int] = []
+
+        def on_timeout(self, token: int) -> None:
+            self.fired.append(token)
+
+    handler = Handler()
+    heap = TimeoutHeap()
+    heap.schedule(-1.0, handler, 1)
+    heap.schedule(-1.0, handler, 2)
+    heap.schedule(100.0, handler, 3)
+    assert len(heap) == 3
+
+    heap.cancel(handler, 1)
+    assert len(heap) == 2
+    assert [t.token for t in heap.pop_due()] == [2]
+    assert handler.fired == []
