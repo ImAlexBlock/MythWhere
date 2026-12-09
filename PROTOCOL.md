@@ -64,7 +64,7 @@ layer->Start(localIp, targetAddr, port)     // vtable +0x20
 - 丢弃 `srcIp == localIp` 以及 `srcIp == 0` 的报文（防回环）
 - 收包 → `sub_10002180` 分发；随后处理 `CTimeoutHeap` 到期项
 
-**最大载荷 1440 字节**是硬上限；超长数据报被直接丢弃（实现里对应 `MAGIC_FILTER`）。
+**1440 字节**是 `recvfrom` 缓冲的长度：超长数据报被**截断**而非丢弃，随后仍按声明的 `length` 校验。所以一个声明载荷很小、却被填充到 2000 字节的帧，截断后依然会分发。实现里对应 `MAGIC_FILTER`。
 
 ### 1.4 地址表示 `CIpAddress`
 
@@ -712,10 +712,10 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 ```
 $ .venv/bin/python -m pytest mythware_proto/tests -q
-71 passed
+73 passed
 $ .venv/bin/python -m mythware_proto.demo both 3
 [teacher] channel=41
 [student] channels=[41] arrived=[(16777343, 41)]
 ```
 
-覆盖点：默认发现目标是组播组 `224.50.50.42:4705`（且与 `sub_5160F0` 的兜底常量、`Feature.dat` 的 `ComlayerAddress` 三方一致）、DES 对照 FIPS 向量、`Feature.dat` 真实解密与再加密、帧头逐字节布局、全部 78 种报文的定长/往返、原生"声明长度 > 写入长度"的补齐行为、分发优先级（事务 → 包处理器）、自发包与超长包丢弃、尾部冗余字节容忍、`CTimeoutHeap` 到期顺序、教师/学生发现握手、`FNXT` 退出、TFNC 抢频道、autoConnect 模式的 OONC/CANC 分支、频道超时清理，以及逐条对照构造器核对的字段语义（`TRMC`/`TRMQ` 的发送方地址、`PSCF`/`MTCF` 的空载荷、`TRNR` 的 result/nameLength 顺序、`QRNR` 的 sequence、`NCTC` 的学生地址、`QRIP`/`QRIW` 的 id、`SCKB` 的目标地址、`LPNT` 的上下文顺序、`ATSP`/`TRIP`/`TRIW`/`VECF`/`TSCF` 的 senderIp 打头）。
+覆盖点：默认发现目标是组播组 `224.50.50.42:4705`（且与 `sub_5160F0` 的兜底常量、`Feature.dat` 的 `ComlayerAddress` 三方一致）、DES 对照 FIPS 向量、`Feature.dat` 真实解密与再加密、帧头逐字节布局、全部 78 种报文的定长/往返、原生"声明长度 > 写入长度"的补齐行为、分发优先级（事务 → 包处理器）、自发包丢弃与超长包截断、尾部冗余字节容忍、`CTimeoutHeap` 到期顺序、教师/学生发现握手、`FNXT` 退出、TFNC 抢频道、autoConnect 模式的 OONC/CANC 分支、频道超时清理，以及逐条对照构造器核对的字段语义（`TRMC`/`TRMQ` 的发送方地址、`PSCF`/`MTCF` 的空载荷、`TRNR` 的 result/nameLength 顺序、`QRNR` 的 sequence、`NCTC` 的学生地址、`QRIP`/`QRIW` 的 id、`SCKB` 的目标地址、`LPNT` 的上下文顺序、`ATSP`/`TRIP`/`TRIW`/`VECF`/`TSCF` 的 senderIp 打头）。
