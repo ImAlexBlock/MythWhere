@@ -5,9 +5,9 @@
 | 模块 | 作用 | 证据 |
 |---|---|---|
 | `LibComLayer.dll` | UDP 传输、事务/包处理器注册表、收发线程 | `CCommunicationLayer` vtable @ `0x100092bc` |
-| `LibBaseTrans.dll` | 39 个 `C*Transaction` / 6 个 `C*PacketHandler`，全部报文编解码 | 781 个导出，含完整 MSVC 修饰名 |
+| `LibBaseTrans.dll` | 39 个 `C*Transaction` / 6 个 `C*PacketHandler`，全部报文编解码 | 780 个导出，含完整 MSVC 修饰名 |
 | `StudentMain.exe` | 学生端会话引导、配置读取、事务实例化 | `sub_4434A0` |
-| `LibNET30.dll` | Winsock 封装 + 可靠组播 | 367 导出，与会话协议无关 |
+| `LibNET30.dll` | Winsock 封装 + 可靠组播 | 366 导出，与会话协议无关 |
 
 实现代码见 `mythware_proto/`，测试见 `mythware_proto/tests/`。
 
@@ -310,7 +310,7 @@ TRNT   +0 sequence  +4 policy                                     8B
 DENT   +0 sequence  +4 frameNumber  +8 totalSize                  12B
 ```
 
-`LANT` 总大小上限 0x4B000 (307200)。
+`LANT` 总大小上限 0x4B000 (307200)：`0x10003f30` 在 `v29 + record+36 > 0x4B000` 时打印 `Thumbnail buffer overflow!` 并丢弃该片。
 
 **SubmitFile**
 
@@ -607,7 +607,7 @@ sequenceDiagram
 - `op=2`：立刻回 `TRKB`，并把载荷 `+24` 作为 `TRKB` 的 `+0`
 - `op=4`：不做事（只释放临界区）
 
-`blockIndex` 超出 `blockCount` 时整包被丢弃并返回 0。sync 包（`op=2`）里 `+20` 在原生代码中**从未被写入**（`v4[12]` 无赋值），属未初始化栈残留；实现按 0 编码，接收端不得依赖该字段。`TRKB` 的位图上限 256 项（`Src[256]` 栈缓冲），超过即截断。
+`blockIndex` 超出 `blockCount` 时整包被丢弃并返回 0。sync 包（`op=2`）里 `+20` 在原生代码中**从未被写入**（`v4[12]` 无赋值），属未初始化栈残留；实现按 0 编码，接收端不得依赖该字段。`TRKB` 的位图上限 256 项（`Src[256]` 栈缓冲），超过即截断（`0x1000dfd0`，本轮未逐指令复核，标记为推测）。
 
 ---
 
@@ -663,16 +663,22 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 ### 6.0 配置键
 
-`Feature.dat` 的 35 个键全部与 `StudentMain.exe` 中的字符串常量一一对应（`UninstId%d` 是格式化模板，展开为 `UninstId0`）。分组：
+`Feature.dat` 的 35 个键里，30 个 `Enable_*` 加 `ComlayerAddress` / `ComlayerPort` / `UninstIdCount` 能在 `StudentMain.exe` 找到对应字符串常量。三个例外：
+
+- `UninstId0` 由格式化模板 `UninstId%d`（ASCII）在运行时拼出，不是独立常量
+- `TrailDays` 在 exe 里既无 ASCII 也无 UTF-16 出现，可能只被安装程序写入
+- 注册表键 `BroadcastMode` / `RefreshThumbnailTime` / `OfflineDuration` 以 **UTF-16** 存放，ASCII 扫描找不到
+
+分组：
 
 | 类别 | 键 |
 |---|---|
 | 传输 | `ComlayerAddress`、`ComlayerPort` |
-| 功能开关（`Enable_*`，共 28 个） | `AnswerSheet`、`AppPolicy`、`BatteryPower`、`CDPolicy`、`Camera`、`Chat`、`ClassCloud`、`Control`、`FileCollection`、`FileDistribution`、`FileSubmission`、`GroupTeaching`、`Monitor`、`NetMovie`、`NetRepeat`、`PrinterPolicy`、`Quiz`、`RemoteCommand`、`RemoteSetting`、`Response`、`ScreenBroadcast`、`ShareBoard`、`StudentDemo`、`Survey`、`UsbPolicy`、`VoiceChat`、`VoiceTeaching`、`WebPolicy`、`Whiteboard`、`Wireless` |
+| 功能开关（`Enable_*`，共 30 个） | `AnswerSheet`、`AppPolicy`、`BatteryPower`、`CDPolicy`、`Camera`、`Chat`、`ClassCloud`、`Control`、`FileCollection`、`FileDistribution`、`FileSubmission`、`GroupTeaching`、`Monitor`、`NetMovie`、`NetRepeat`、`PrinterPolicy`、`Quiz`、`RemoteCommand`、`RemoteSetting`、`Response`、`ScreenBroadcast`、`ShareBoard`、`StudentDemo`、`Survey`、`UsbPolicy`、`VoiceChat`、`VoiceTeaching`、`WebPolicy`、`Whiteboard`、`Wireless` |
 | 授权 | `TrailDays`（实测 30） |
 | 卸载追踪 | `UninstIdCount`、`UninstId0`… |
 
-开关值为 `1` 表示启用、`0` 表示禁用；实测该版本禁用 `BatteryPower`、`ClassCloud`、`NetRepeat`、`ShareBoard`、`Wireless` 五项。注册表另有两个**不在** `Feature.dat` 里的键：`BroadcastMode`（见 §1.2）、`RefreshThumbnailTime` / `OfflineDuration`（`StudentMain!sub_4434A0` 读取后分别传给 `CPassiveThumbnailTransaction::SetThumbnailRefreshTime` 与 `sub_415900`）。
+开关值为 `1` 表示启用、`0` 表示禁用；实测该版本禁用 `BatteryPower`、`ClassCloud`、`NetRepeat`、`ShareBoard`、`Wireless` 五项。注册表另有三个**不在** `Feature.dat` 里的键：`BroadcastMode`（见 §1.2）、`RefreshThumbnailTime` 与 `OfflineDuration`（`StudentMain!sub_4434A0` 读取后分别传给 `CPassiveThumbnailTransaction::SetThumbnailRefreshTime` 与 `sub_415900`）。
 
 `sub_415900`（`0x415900`）只接受 `[5000, 120000]` 毫秒：`if ((a2 - 5000) <= 0x1C138)`，超出范围时**静默忽略**并保留原值。
 
@@ -696,7 +702,7 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 | `constants.py` | 78 个 magic、事务 GUID、头部尺寸、`MAGIC_FILTER=1440` |
 | `framing.py` | 28 字节头编解码、单帧/流式解析 |
 | `codec.py` | 小端读写器、UTF-16LE、`ClientId`、GUID |
-| `messages.py` | 78 种报文的字段表 + `encode`/`decode`，含 4 个自定义编解码 |
+| `messages.py` | 78 种报文的字段表 + `encode`/`decode`，含 5 个自定义编解码（覆盖 6 种报文） |
 | `session.py` | 事务表、包处理器表、`CTimeoutHeap` 等价物、通信层、UDP 传输 |
 | `endpoints.py` | `TeacherEndpoint` / `StudentEndpoint`，发现流程的可运行移植 |
 | `demo.py` | 真实 socket 上的教师 + 学生演示 |
@@ -706,7 +712,7 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 ```
 $ .venv/bin/python -m pytest mythware_proto/tests -q
-45 passed
+71 passed
 $ .venv/bin/python -m mythware_proto.demo both 3
 [teacher] channel=41
 [student] channels=[41] arrived=[(16777343, 41)]

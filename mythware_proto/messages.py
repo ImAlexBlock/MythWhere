@@ -498,10 +498,11 @@ _spec(Magic.AAPR, "ResponseAnswer", [
     F("channel", "u32", 0),
     F("answerIndex", "u32", 4),
     F("answerId", "u32", 8),
-    F("textLength", "u32", 12, "byte length including the terminating NUL"),
+    F("textLength", "u32", 12, "2*chars, excluding the NUL terminator"),
     F("text", "bytes:textLength", 16),
-], pad=2, note="SendAnswer @0x10019580; textLength = 2*chars, then a NUL terminator; "
-              "declared = 2*chars+18")
+], pad=2,
+      note="SendAnswer @0x10019580: v4[10] = 2*chars (NUL excluded), the copy "
+           "then writes the NUL too, declared = 2*chars+18")
 
 _spec(Magic.RABW, "AskCodrawRet", [
     F("peerId", "u32", 0, "this+16"),
