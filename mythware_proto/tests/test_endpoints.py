@@ -154,3 +154,72 @@ def test_student_expires_silent_channels():
 
     assert student.expire(timeout_s=0.0) == [4]
     assert student.channels == {}
+
+
+def _sent_names(layer: CommunicationLayer, sink: list) -> list[str]:
+    return [Magic(struct.unpack_from("<I", frame, 0)[0]).name for frame, _ in sink]
+
+
+def test_teacher_ignores_its_own_panc_echo_and_other_channels():
+    # 0x10005766: the PANC branch acts only when the channel matches AND the
+    # address is not ours.
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    sink: list = []
+    layer.attach_sink(lambda frame, target: sink.append((frame, target)))
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T")
+    teacher.start(now=0.0)
+    channel = teacher.channel
+
+    sink.clear()
+    layer.feed(build_packet(Magic.PANC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.PANC, channel=channel,
+                                   teacherIp=_u32("10.0.0.1"))),
+               ("10.0.0.1", 4705))
+    assert sink == []  # our own broadcast echoed back
+
+    layer.feed(build_packet(Magic.PANC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.PANC, channel=(channel + 5) % 100,
+                                   teacherIp=_u32("10.0.0.9"))),
+               ("10.0.0.9", 4705))
+    assert sink == []  # a different channel is none of our business
+
+
+def test_teacher_fights_a_rival_then_reapplies():
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    sink: list = []
+    layer.attach_sink(lambda frame, target: sink.append((frame, target)))
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T")
+    teacher.start(now=0.0)
+    channel = teacher.channel
+
+    sink.clear()
+    layer.feed(build_packet(Magic.PANC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.PANC, channel=channel,
+                                   teacherIp=_u32("10.0.0.9"))),
+               ("10.0.0.9", 4705))
+    # TFNC at the rival, then a fresh PANC on a new channel.
+    assert _sent_names(layer, sink) == ["TFNC", "PANC"]
+    assert teacher.channel != channel
+
+
+def test_teacher_yields_to_tfnc_until_it_has_decided():
+    # 0x10005876: a TFNC makes an undecided teacher re-apply; once this+12 is
+    # set it ignores the fight.
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    sink: list = []
+    layer.attach_sink(lambda frame, target: sink.append((frame, target)))
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T")
+    teacher.start(now=0.0)
+
+    sink.clear()
+    layer.feed(build_packet(Magic.TFNC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.TFNC, teacherIp=_u32("10.0.0.9"))),
+               ("10.0.0.9", 4705))
+    assert _sent_names(layer, sink) == ["PANC"]
+
+    teacher._decided = True
+    sink.clear()
+    layer.feed(build_packet(Magic.TFNC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.TFNC, teacherIp=_u32("10.0.0.9"))),
+               ("10.0.0.9", 4705))
+    assert sink == []

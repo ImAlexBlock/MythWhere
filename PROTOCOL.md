@@ -546,16 +546,19 @@ switch magic:
 ### 5.4 教师侧应答（`CFindTeacherTransaction::OnReceiveComplete` @ `0x100056f0`）
 
 ```
-PANC: payload+0（频道）== 本机频道(this+11) → 忽略
-      否则 SendFightChannel(payload+4 = 对端教师 IP) TFNC，
-           清 50ms 定时器、重选频道、重发 PANC
+PANC: payload+0（频道）!= 本机频道(this+11) 或 payload+4 == 本机 IP → 忽略
+      否则 SendFightChannel(payload+4 = 对端教师 IP) TFNC；若已定频道(this+12) 则停
+           否则清 50ms 定时器、重选频道、重发 PANC
 KACA: 已定频道（this+12 != 0）→ SendAnswerAccessible(payload+0 = 学生 IP)  WACA
 OONC: autoConnect==0 / payload+0 == 本机IP / (payload+8 & this+15)==0
       / payload+12 < 本机序号 → 忽略；否则 ReportOnlyOneFailedEvent()
 NCTC: ReportConnectCanceledEvent(payload+0 = clientId(6), payload+6 = 学生地址)
 ```
 
-教师侧**不处理 `WACA`**——它只发不收。`TFNC` 处理器只读 `payload+0`（抢频道方的 IP）并回打，频道号不随 `TFNC` 传递。
+TFNC: 已定频道(this+12) 或 payload+0 == 本机 IP → 忽略
+      否则清 50ms 定时器、重选频道、重发 PANC
+
+教师侧**不处理 `WACA`**——它只发不收。`TFNC` 的载荷只有抢频道方的 IP（`payload+0`），频道号不随 `TFNC` 传递。两条分支是**对称**的：PANC 是"别人占了我的频道"，TFNC 是"别人让我让出频道"，都会重选并重发 PANC；区别在 PANC 分支先发一次 TFNC。
 
 ### 5.5 心跳与超时
 

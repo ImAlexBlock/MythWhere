@@ -157,6 +157,9 @@ class TeacherEndpoint:
     channel: int = 0
     _apply_started: float = 0.0
     _sequence: int = 0
+    #: Native ``this+12``: set once the teacher has settled on a channel, which
+    #: makes it ignore further PANC/TFNC fights.
+    _decided: bool = False
 
     def __post_init__(self) -> None:
         self.layer.transactions.register(self)
@@ -228,23 +231,36 @@ class TeacherEndpoint:
             body = decode(Magic.KACA, packet.payload)
             self.send_answer_accessible(body["studentIp"])
         elif packet.magic == Magic.PANC:
+            # 0x10005766: act only when the rival picked OUR channel and is not
+            # us (the stack echoes our own broadcast back).
             body = decode(Magic.PANC, packet.payload)
-            # 0x10005766: ignore only when both the channel and the address
-            # match, i.e. our own broadcast echoed back by the stack.
-            if body["channel"] == self.channel and body["teacherIp"] == self._ip:
+            if body["channel"] != self.channel or body["teacherIp"] == self._ip:
                 return
-            # Rival teacher on our channel: chase it off, then re-apply.
             self.send_fight_channel(body["teacherIp"])
-            self.layer.timers.cancel(self, TOKEN_APPLY)
-            self.channel = (self.channel + 1) % CHANNEL_MODULUS
-            self._apply_started = time.monotonic()
-            self.send_apply_channel()
-            self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
+            if self._decided:
+                return
+            self._restart_apply()
+        elif packet.magic == Magic.TFNC:
+            # 0x10005876: the rival fought us. Yield by re-applying unless we
+            # already settled on a channel or this is our own echo.
+            body = decode(Magic.TFNC, packet.payload)
+            if self._decided or body["teacherIp"] == self._ip:
+                return
+            self._restart_apply()
+
+    def _restart_apply(self) -> None:
+        """Cancel the apply timer, pick a new channel and re-broadcast PANC."""
+        self.layer.timers.cancel(self, TOKEN_APPLY)
+        self.channel = (self.channel + 1) % CHANNEL_MODULUS
+        self._apply_started = time.monotonic()
+        self.send_apply_channel()
+        self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
 
     def on_timeout(self, token: int, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         if token == TOKEN_APPLY:
             if (now - self._apply_started) * 1000 > APPLY_DEADLINE_MS:
+                self._decided = True
                 self.send_announce_channel()
                 self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self,
                                            TOKEN_ANNOUNCE)
