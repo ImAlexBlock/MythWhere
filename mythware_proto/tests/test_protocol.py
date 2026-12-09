@@ -679,3 +679,35 @@ def test_spec_table_field_counts_match_the_decoders():
         assert len(decoded) == count, f"{name}: doc says {count}, decoder gives {len(decoded)}"
         checked += 1
     assert checked >= 70
+
+
+def _kind_size(kind: str, values: dict[str, object]) -> int:
+    base, _, arg = kind.partition(":")
+    base = base.split("[", 1)[0]
+    if "[]" in kind:
+        return 0  # variable-length arrays are checked through their count field
+    if base == "wstr_fixed":
+        return 2 * int(arg)
+    if base == "wstr":
+        return 2 * (len(str(values.get("teacherName", ""))) + 1)
+    if base == "bytes":
+        return int(arg) if arg and arg.isdigit() else 0
+    return {"u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4,
+            "u64": 8, "i64": 8, "clientid": 6, "guid": 16}.get(base, 0)
+
+
+def test_declared_length_matches_the_last_field_end():
+    # encode and decode share one field table, so a wrong offset round-trips.
+    # Pin the table against the declared length instead.
+    for spec in MESSAGE_SPECS.values():
+        if spec.fixed_length is None or spec.custom is not None:
+            continue
+        values = _sample(spec)
+        cursor = 0
+        for fld in spec.fields:
+            if fld.offset is not None:
+                cursor = fld.offset
+            cursor += _kind_size(fld.kind, values)
+        assert cursor <= spec.fixed_length, f"{spec.name}: fields end at {cursor}"
+        assert spec.fixed_length - cursor <= spec.trailing_pad + 4, (
+            f"{spec.name}: {spec.fixed_length - cursor} unexplained tail bytes")

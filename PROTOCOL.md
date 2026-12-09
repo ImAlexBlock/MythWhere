@@ -716,7 +716,7 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 ```
 $ .venv/bin/python -m pytest mythware_proto/tests -q
-75 passed
+76 passed
 $ .venv/bin/python -m mythware_proto.demo both 3
 [teacher] channel=41
 [student] channels=[41] arrived=[(16777343, 41)]
