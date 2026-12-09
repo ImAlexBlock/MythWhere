@@ -57,6 +57,9 @@ class MessageSpec:
     fields: tuple[Field, ...] = ()
     #: declared payload length for fixed-size messages
     fixed_length: int | None = None
+    #: bytes actually handed to the socket when it differs from the declared
+    #: length (SendAnnounceAutoConnect declares 84 but sends 112)
+    wire_length: int | None = None
     #: bytes the builder declares but does not write (variable-size messages)
     trailing_pad: int = 0
     note: str = ""
@@ -76,10 +79,13 @@ MESSAGE_SPECS: dict[Magic, MessageSpec] = {}
 
 def _spec(magic: Magic, name: str, fields: Sequence[Field] = (),
           length: int | None = None, pad: int = 0, note: str = "",
-          custom: str | None = None) -> MessageSpec:
+          custom: str | None = None, wire: int | None = None) -> MessageSpec:
     if magic in MESSAGE_SPECS:
         raise RuntimeError(f"duplicate spec for {magic.name}")
-    spec = MessageSpec(magic, name, tuple(fields), length, pad, note, custom)
+    spec = MessageSpec(magic=magic, name=name, fields=tuple(fields),
+                       fixed_length=length, trailing_pad=pad, note=note,
+                       custom=custom,
+                       wire_length=wire if wire is not None else length)
     MESSAGE_SPECS[magic] = spec
     return spec
 
@@ -116,7 +122,9 @@ _spec(Magic.CANC, "AnnounceAutoConnect", [
     F("interval", "u32", 8, "this+15 (announce interval, ms/1000)"),
     F("autoConnect", "u32", 12, "always 1"),
     F("teacherName", "wstr_fixed:34", 16),
-], length=84, note="SendAnnounceAutoConnect @0x10005c60; always sends 112 bytes",
+], length=84, wire=112,
+      note="SendAnnounceAutoConnect @0x10005c60: declares 84, sends 112 "
+           "(0x10005d5c `push 70h`)",
       custom="announce_auto_connect")
 
 _spec(Magic.KACA, "AskAccessible", [
@@ -765,21 +773,32 @@ def _encode_announce_channel(v: dict[str, object]) -> bytes:
     return w.bytes()
 
 
+#: SendAnnounceAutoConnect declares an 84-byte payload but hands the socket
+#: 112 bytes (0x10005d5c: `push 70h`). The extra 28 bytes carry whatever the
+#: name's NUL terminator and the following object bytes happen to be, so the
+#: bytes past +84 are written as zero here rather than truncated away.
+CANC_WIRE_LENGTH = 112
+
+
 def _encode_announce_auto_connect(v: dict[str, object]) -> bytes:
     """CFindTeacherTransaction::SendAnnounceAutoConnect @0x10005c60.
 
-    Writes ``flags`` (bit17+ = name chars), channel, random, 1, then the name
-    at payload+16, declares 84 and sends 112 bytes (84 payload).
+    Writes ``flags`` (bit17+ = name chars), the teacher address, the interval,
+    1, then the name at payload+16. Declares 84 but sends 112.
     """
     name = str(v["teacherName"])
     raw = name.encode("utf-16-le", "surrogatepass")
     chars = len(raw) // 2
     flags = (int(v.get("channel", 0)) & 0xFF) | (chars << 17)
+    body = raw + b"\0\0"
     w = Writer()
     w.u32(flags).u32(int(v.get("teacherIp", 0))).u32(int(v.get("interval", 0)))
     w.u32(int(v.get("autoConnect", 1)))
-    w.raw(raw + b"\0\0")
-    w.pad_to(84)
+    w.raw(body)
+    # The native copy is unbounded; a name of 33+ chars spills past the declared
+    # payload into the 28 slack bytes the builder still sends.
+    if len(w) < CANC_WIRE_LENGTH:
+        w.raw(b"\0" * (CANC_WIRE_LENGTH - len(w)))
     return w.bytes()
 
 
@@ -915,6 +934,14 @@ def _decode_thumbnail_ack(payload: bytes) -> dict[str, object]:
     return out
 
 
+#: Names the custom codecs read that the declarative field table omits: the
+#: values NANC/CANC pack into their flags dword, and SRNT's ``stale`` sentinel.
+_CUSTOM_EXTRA: dict[str, frozenset[str]] = {
+    "thumbnail_ack": frozenset({"stale"}),
+    "announce_channel": frozenset({"channel", "locked", "memberCount"}),
+    "announce_auto_connect": frozenset({"channel"}),
+}
+
 _CUSTOM: dict[str, tuple] = {
     "thumbnail_ack": (_encode_thumbnail_ack, _decode_thumbnail_ack),
     "announce_auto_connect": (_encode_announce_auto_connect,
@@ -925,11 +952,23 @@ _CUSTOM: dict[str, tuple] = {
 }
 
 
+def _reject_unknown(spec: MessageSpec, values: dict[str, object]) -> None:
+    """A misspelt field name would otherwise be sent as a silent default."""
+    known = {f.name for f in spec.fields}
+    # The custom codecs read a few names the field table does not declare.
+    known |= _CUSTOM_EXTRA.get(spec.custom or "", frozenset())
+    unknown = set(values) - known
+    if unknown:
+        raise ProtocolError(
+            f"{spec.name}: unknown field(s) {', '.join(sorted(unknown))}")
+
+
 def encode(magic: int | Magic, **values) -> bytes:
     """Encode a payload; returns exactly the declared payload length."""
     spec = MESSAGE_SPECS.get(Magic(int(magic)))
     if spec is None:
         raise ProtocolError(f"unknown magic 0x{int(magic):08X}")
+    _reject_unknown(spec, values)
     if spec.custom is not None:
         return _CUSTOM[spec.custom][0](values)
     w = Writer()
@@ -963,7 +1002,15 @@ def decode(magic: int | Magic, payload: bytes) -> dict[str, object]:
     if spec is None:
         raise ProtocolError(f"unknown magic 0x{int(magic):08X}")
     if spec.custom is not None:
-        return _CUSTOM[spec.custom][1](payload)
+        out = _CUSTOM[spec.custom][1](payload)
+        # The declarative path enforces the declared length; custom codecs are
+        # variable-size, so only the trailing-slack rule applies.
+        limit = (spec.fixed_length + (spec.wire_length or 0) - (spec.fixed_length or 0)
+                 if spec.fixed_length is not None else None)
+        if limit is not None and len(payload) > limit:
+            raise ProtocolError(
+                f"{spec.name}: payload {len(payload)}B, expected at most {limit}B")
+        return out
     if spec.fixed_length is not None and len(payload) != spec.fixed_length:
         raise ProtocolError(
             f"{spec.name}: payload {len(payload)}B, declared {spec.fixed_length}B")

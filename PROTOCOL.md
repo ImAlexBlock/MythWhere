@@ -246,7 +246,7 @@ NANC   +0 flags     +4 teacherIp     +8 teacherName(wstr)
        members 紧跟名字的 NUL 之后，每个 6B
        声明 11+2c+6n，实际写 10+2c+6n
 CANC   +0 flags     +4 teacherIp     +8 interval     +12 autoConnect(=1)
-       +16 teacherName（定长 34 wchar 区）                  84B（实际发 112B）
+       +16 teacherName（NUL 结尾，无长度上限）             声明 84B / 实发 112B
        flags 的字节 0 = channel，bit16 恒为 0，bit17 起 = nameChars
 OONC   +0 teacherIp  +4 channel  +8 interval  +12 sequence     16B
 KACA   +0 studentIp                                            4B

@@ -139,7 +139,9 @@ def test_every_fixed_length_spec_encodes_to_its_declared_length():
             continue
         values = _sample(spec)
         payload = encode(spec.magic, **values)
-        assert len(payload) == spec.fixed_length, spec.name
+        # CANC declares 84 but the builder hands the socket 112 bytes.
+        assert len(payload) == spec.wire_length, spec.name
+        assert len(payload) >= spec.fixed_length, spec.name
 
 
 def test_every_spec_roundtrips_its_sample():
@@ -236,7 +238,9 @@ def test_auto_connect_announce_is_84_bytes_with_flags_at_zero():
     # The dword at +0 is: channel in byte0, nameChars<<17, bit16 cleared.
     payload = encode(Magic.CANC, channel=5, teacherIp=0x0A000001, interval=7,
                      autoConnect=1, teacherName="abc")
-    assert len(payload) == 84
+    # Declared 84, but 0x10005d5c pushes 0x70 = 112 bytes at the socket.
+    assert len(payload) == 112
+    assert MESSAGE_SPECS[Magic.CANC].fixed_length == 84
     flags, ip, interval, auto = struct.unpack_from("<IIII", payload, 0)
     assert flags & 0xFF == 5
     assert flags >> 17 == 3  # "abc"
@@ -598,3 +602,21 @@ def test_thumbnail_ack_covers_all_three_native_forms():
     assert struct.unpack_from("<Ii", stale, 4) == (0, -1)
     # -1 must not be read as 4294967295 entries.
     assert decode(Magic.SRNT, stale)["blockCount"] == -1
+
+
+def test_encode_rejects_an_unknown_field_name():
+    # A misspelt field used to be dropped and the default sent silently.
+    with pytest.raises(ProtocolError, match="unknown field"):
+        encode(Magic.PANC, channel=1, teacherIp=2, typo=99)
+    # The packed announce values are still accepted.
+    encode(Magic.NANC, channel=1, locked=0, teacherIp=2,
+           teacherName="x", members=[])
+
+
+def test_custom_codec_decode_respects_the_wire_length():
+    payload = encode(Magic.CANC, channel=1, teacherIp=1, interval=5,
+                     teacherName="x")
+    assert len(payload) == 112
+    decode(Magic.CANC, payload)
+    with pytest.raises(ProtocolError):
+        decode(Magic.CANC, payload + b"\0")
