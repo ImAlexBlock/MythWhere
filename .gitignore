@@ -1,0 +1,13 @@
+# Reverse-engineering workspace: the vendor distribution, extracted binaries
+# and IDA databases stay out of the repository.
+backup/
+work/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# macOS
+.DS_Store

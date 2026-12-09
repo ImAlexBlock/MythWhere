@@ -1,0 +1,156 @@
+"""End-to-end test: the ported teacher/student endpoints discover each other."""
+
+from __future__ import annotations
+
+import struct
+
+from mythware_proto import Magic, TransactionGuid, build_packet, decode, encode
+from mythware_proto.endpoints import StudentEndpoint, TeacherEndpoint
+from mythware_proto.session import CommunicationLayer
+
+
+def _u32(ip: str) -> int:
+    return struct.unpack("<I", bytes(int(p) for p in ip.split(".")))[0]
+
+
+class Bus:
+    """Delivers frames between endpoints; loopback is what the native
+    transport suppresses, so self-sends are dropped here too."""
+
+    def __init__(self) -> None:
+        self.nodes: list[tuple[str, CommunicationLayer]] = []
+
+    def attach(self, ip: str, layer: CommunicationLayer) -> None:
+        self.nodes.append((ip, layer))
+        layer.attach_sink(lambda frame, target: self.deliver(ip, frame, target))
+
+    def deliver(self, sender: str, frame: bytes, target: tuple[str, int]) -> None:
+        for ip, layer in self.nodes:
+            if ip == sender:
+                continue
+            layer.feed(frame, (sender, 4705))
+
+def test_teacher_discovers_then_answers_the_student():
+    bus = Bus()
+    teacher_layer = CommunicationLayer(local_ip="10.0.0.1")
+    student_layer = CommunicationLayer(local_ip="10.0.0.2")
+    bus.attach("10.0.0.1", teacher_layer)
+    bus.attach("10.0.0.2", student_layer)
+
+    teacher = TeacherEndpoint(teacher_layer, "10.0.0.1", "Mr. T",
+                              members=[(0x11223344, 0x5566)])
+    student = StudentEndpoint(student_layer, "10.0.0.2",
+                              client_id=(0x11223344, 0x5566))
+
+    # Startup broadcasts PANC (broadcast address is 255.255.255.255 in the
+    # native code; the bus fans it out to every peer).
+    teacher.start(now=0.0)
+    assert teacher_layer.stats["sent"] == 1
+
+    # Nothing is announced yet, so the student has no channel.
+    assert student.channels == {}
+
+    # After the 2000 ms apply deadline the teacher switches to NANC.
+    teacher.on_timeout(0, now=2.5)
+
+    # PANC, NANC, then the WACA answering the student's KACA.
+    assert teacher_layer.stats["sent"] == 3
+    assert list(student.channels) == [teacher.channel]
+    record = student.channels[teacher.channel]
+    assert record.teacher_ip == _u32("10.0.0.1")
+    assert record.name == "Mr. T"
+
+    # The student's KACA made the teacher answer with WACA, which raises the
+    # arrive event exactly once.
+    assert student.arrived == [(_u32("10.0.0.1"), teacher.channel)]
+    assert student_layer.stats["sent"] == 1  # KACA
+    assert teacher_layer.stats["sent"] == 3  # PANC, NANC, WACA
+
+    # A repeat NANC for a known channel does not re-ask.
+    teacher.send_announce_channel()
+    assert student_layer.stats["sent"] == 1
+    assert len(student.arrived) == 1
+
+
+def test_teacher_chases_a_rival_off_its_channel():
+    bus = Bus()
+    teacher_layer = CommunicationLayer(local_ip="10.0.0.1")
+    rival_layer = CommunicationLayer(local_ip="10.0.0.9")
+    bus.attach("10.0.0.1", teacher_layer)
+    bus.attach("10.0.0.9", rival_layer)
+
+    teacher = TeacherEndpoint(teacher_layer, "10.0.0.1", "Mr. T")
+    teacher.start(now=0.0)
+    my_channel = teacher.channel
+
+    # A rival announces the same channel from another address.
+    rival_layer.send(build_packet(
+        Magic.PANC, TransactionGuid.FIND_TEACHER,
+        encode(Magic.PANC, channel=my_channel, teacherIp=_u32("10.0.0.9"))),
+        ("10.0.0.1", 4705))
+
+    # TFNC went out, the channel moved, and PANC was re-broadcast.
+    assert teacher.channel != my_channel
+    assert teacher_layer.stats["sent"] == 3  # initial PANC, TFNC, new PANC
+
+
+def test_auto_connect_mode_uses_o_o_n_c_and_c_a_n_c():
+    bus = Bus()
+    layer = CommunicationLayer(local_ip="10.0.0.1")
+    bus.attach("10.0.0.1", layer)
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T", auto_connect=True)
+    teacher.start(now=0.0)
+
+    assert layer.stats["sent"] == 2  # OONC then CANC
+
+    teacher.on_timeout(2, now=1.0)   # re-send OONC
+    teacher.on_timeout(1, now=1.0)   # re-send CANC
+    assert layer.stats["sent"] == 4
+
+
+def test_student_ignores_canc_when_not_in_auto_connect_mode():
+    bus = Bus()
+    student_layer = CommunicationLayer(local_ip="10.0.0.2")
+    bus.attach("10.0.0.2", student_layer)
+    student = StudentEndpoint(student_layer, "10.0.0.2")
+
+    student_layer.feed(build_packet(
+        Magic.CANC, TransactionGuid.FIND_TEACHER,
+        encode(Magic.CANC, channel=3, teacherIp=_u32("10.0.0.1"),
+               interval=5, teacherName="Mr. T")), ("10.0.0.1", 4705))
+
+    assert student.channels == {}
+    assert student_layer.stats["sent"] == 0
+
+
+def test_student_answers_canc_in_auto_connect_mode():
+    bus = Bus()
+    student_layer = CommunicationLayer(local_ip="10.0.0.2")
+    bus.attach("10.0.0.2", student_layer)
+    student = StudentEndpoint(student_layer, "10.0.0.2", auto_connect=True)
+
+    student_layer.feed(build_packet(
+        Magic.CANC, TransactionGuid.FIND_TEACHER,
+        encode(Magic.CANC, channel=3, teacherIp=_u32("10.0.0.1"),
+               interval=5, teacherName="Mr. T")), ("10.0.0.1", 4705))
+
+    assert list(student.channels) == [3]
+    assert student_layer.stats["sent"] == 1  # KACA
+    kaca = decode(Magic.KACA, encode(Magic.KACA, studentIp=_u32("10.0.0.2")))
+    assert kaca["studentIp"] == _u32("10.0.0.2")
+
+
+def test_student_expires_silent_channels():
+    bus = Bus()
+    student_layer = CommunicationLayer(local_ip="10.0.0.2")
+    bus.attach("10.0.0.2", student_layer)
+    student = StudentEndpoint(student_layer, "10.0.0.2")
+
+    student_layer.feed(build_packet(
+        Magic.NANC, TransactionGuid.FIND_TEACHER,
+        encode(Magic.NANC, channel=4, teacherIp=_u32("10.0.0.1"),
+               teacherName="Mr. T", members=[])), ("10.0.0.1", 4705))
+    assert list(student.channels) == [4]
+
+    assert student.expire(timeout_s=0.0) == [4]
+    assert student.channels == {}

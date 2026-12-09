@@ -1,0 +1,262 @@
+"""Runnable teacher / student endpoints for the FindTeacher exchange.
+
+These are faithful ports of the two native transactions:
+
+``CFindTeacherTransaction`` (teacher, LibBaseTrans 0x10004f80/0x100056f0)
+    - picks ``channel = GetTickCount() % 100`` and broadcasts PANC every 50 ms
+      for at most 2000 ms, then broadcasts NANC every 1000 ms;
+    - answers KACA with WACA;
+    - on a PANC for its own channel it broadcasts TFNC at the rival teacher and
+      starts over with a new channel;
+    - in auto-connect mode it broadcasts OONC + CANC every 1000 ms instead.
+
+``CPassiveFindTeacherTransaction`` (student, 0x10006180/0x10006520)
+    - keeps a channel map keyed on the low byte of the NANC/CANC flags;
+    - on an unknown channel it unicasts KACA to the teacher address from
+      payload+4;
+    - on WACA it reports the channel as arrived;
+    - on TQNC it drops the channel.
+"""
+
+from __future__ import annotations
+
+import struct
+import time
+from dataclasses import dataclass, field
+
+from .constants import (DEFAULT_GROUP, DEFAULT_PORT, GLOBAL_BROADCAST, Magic,
+                        TransactionGuid)
+from .framing import Packet, build_packet
+from .messages import decode, encode
+from .session import CommunicationLayer
+
+FIND_TEACHER = TransactionGuid.FIND_TEACHER
+
+#: Default discovery destination: the multicast group from Feature.dat, not the
+#: global broadcast address. ``StudentMain!sub_438E70`` only falls back to
+#: ``GLOBAL_BROADCAST`` when the registry sets ``BroadcastMode = 1``.
+BROADCAST = (DEFAULT_GROUP, DEFAULT_PORT)
+
+#: Native constants from CFindTeacherTransaction.
+APPLY_REPEAT_MS = 50
+APPLY_DEADLINE_MS = 2000
+ANNOUNCE_REPEAT_MS = 1000
+CHANNEL_MODULUS = 100
+
+#: Timeout tokens, matching the native OnTimeout switch.
+TOKEN_APPLY = 0
+TOKEN_ANNOUNCE = 1
+TOKEN_ONLY_ONE = 2
+
+
+def _ip_to_u32(ip: str) -> int:
+    return struct.unpack("<I", bytes(int(p) for p in ip.split(".")))[0]
+
+
+def _u32_to_ip(value: int) -> str:
+    return ".".join(str((value >> (8 * i)) & 0xFF) for i in range(4))
+
+
+@dataclass(slots=True)
+class ChannelRecord:
+    """One entry of the student's channel map (native struct is 0x58 bytes)."""
+
+    teacher_ip: int
+    locked: bool
+    name: str
+    first_seen: float
+    last_announce: float
+    arrived: bool = False
+
+
+@dataclass
+class StudentEndpoint:
+    """``CPassiveFindTeacherTransaction``."""
+
+    layer: CommunicationLayer
+    local_ip: str
+    client_id: tuple[int, int] = (0, 0)
+    auto_connect: bool = False
+    channels: dict[int, ChannelRecord] = field(default_factory=dict)
+    arrived: list[tuple[int, int]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.layer.transactions.register(self)
+
+    # -- TransactionHandler -------------------------------------------------
+    transaction = FIND_TEACHER
+
+    def on_receive(self, packet: Packet, source: tuple[str, int]) -> None:
+        if packet.magic == Magic.NANC:
+            self._announce(packet.payload, is_auto_connect=False)
+        elif packet.magic == Magic.CANC:
+            self._announce(packet.payload, is_auto_connect=True)
+        elif packet.magic == Magic.WACA:
+            body = decode(Magic.WACA, packet.payload)
+            record = self.channels.get(body["channel"])
+            if record is None:
+                return
+            # Native: the first WACA for a channel raises the arrive event.
+            if not record.arrived:
+                record.arrived = True
+                self.arrived.append((record.teacher_ip, body["channel"]))
+        elif packet.magic == Magic.TQNC:
+            channel = decode(Magic.TQNC, packet.payload)["channel"]
+            self.channels.pop(channel, None)
+
+    def on_timeout(self, token: int) -> None:
+        # The passive side has a single 1000 ms channel-expiry scan.
+        self.expire()
+
+    def _teacher_target(self, teacher_ip: int) -> tuple[str, int]:
+        return self.layer.target(_u32_to_ip(teacher_ip))
+
+    # -- internals ----------------------------------------------------------
+    def _announce(self, payload: bytes, *, is_auto_connect: bool) -> None:
+        if is_auto_connect != self.auto_connect:
+            return
+        body = decode(Magic.NANC if not is_auto_connect else Magic.CANC, payload)
+        channel = body["channel"]
+        now = time.monotonic()
+        record = self.channels.get(channel)
+        if record is None:
+            record = ChannelRecord(
+                teacher_ip=body["teacherIp"], locked=bool(body["locked"]),
+                name=body["teacherName"], first_seen=now, last_announce=now)
+            self.channels[channel] = record
+            # Unknown channel: ask the teacher that announced it.
+            self.layer.send(build_packet(
+                Magic.KACA, FIND_TEACHER,
+                encode(Magic.KACA, studentIp=_ip_to_u32(self.local_ip))),
+                self._teacher_target(record.teacher_ip))
+        else:
+            record.last_announce = now
+
+    def expire(self, timeout_s: float | None = None) -> list[int]:
+        """Drop channels that stopped announcing; returns their numbers."""
+        limit = timeout_s if timeout_s is not None else 5.0
+        now = time.monotonic()
+        stale = [ch for ch, rec in self.channels.items()
+                 if now - rec.last_announce > limit]
+        for ch in stale:
+            del self.channels[ch]
+        return stale
+
+
+@dataclass
+class TeacherEndpoint:
+    """``CFindTeacherTransaction``."""
+
+    layer: CommunicationLayer
+    local_ip: str
+    name: str
+    client_id: tuple[int, int] = (0, 0)
+    members: list[tuple[int, int]] = field(default_factory=list)
+    auto_connect: bool = False
+    interval: int = 5
+    channel: int = 0
+    _apply_started: float = 0.0
+    _sequence: int = 0
+
+    def __post_init__(self) -> None:
+        self.layer.transactions.register(self)
+        self._ip = _ip_to_u32(self.local_ip)
+
+    transaction = FIND_TEACHER
+
+    # -- startup ------------------------------------------------------------
+    def start(self, now: float | None = None) -> None:
+        """``CFindTeacherTransaction::Startup``."""
+        now = time.monotonic() if now is None else now
+        self._apply_started = now
+        if self.auto_connect:
+            self.send_announce_only_one()
+            self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ONLY_ONE)
+            self.send_announce_auto_connect()
+            self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ANNOUNCE)
+        else:
+            self.channel = int(now * 1000) % CHANNEL_MODULUS
+            self.send_apply_channel()
+            self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
+
+    # -- senders ------------------------------------------------------------
+    def send_apply_channel(self) -> None:
+        self.layer.send(build_packet(
+            Magic.PANC, FIND_TEACHER,
+            encode(Magic.PANC, channel=self.channel, teacherIp=self._ip)),
+            BROADCAST)
+
+    def send_announce_channel(self) -> None:
+        self.layer.send(build_packet(
+            Magic.NANC, FIND_TEACHER,
+            encode(Magic.NANC, channel=self.channel, teacherIp=self._ip,
+                   teacherName=self.name, members=self.members)),
+            BROADCAST)
+
+    def send_announce_auto_connect(self) -> None:
+        self.layer.send(build_packet(
+            Magic.CANC, FIND_TEACHER,
+            encode(Magic.CANC, channel=self.channel, teacherIp=self._ip,
+                   interval=self.interval, teacherName=self.name)),
+            BROADCAST)
+
+    def send_announce_only_one(self) -> None:
+        self._sequence += 1
+        self.layer.send(build_packet(
+            Magic.OONC, FIND_TEACHER,
+            encode(Magic.OONC, teacherIp=self._ip, channel=self.channel,
+                   interval=self.interval, sequence=self._sequence)),
+            BROADCAST)
+
+    def _peer_target(self, ip: int) -> tuple[str, int]:
+        return self.layer.target(_u32_to_ip(ip))
+
+    def send_answer_accessible(self, student_ip: int) -> None:
+        self.layer.send(build_packet(
+            Magic.WACA, FIND_TEACHER,
+            encode(Magic.WACA, teacherIp=self._ip, channel=self.channel)),
+            self._peer_target(student_ip))
+
+    def send_fight_channel(self, rival_ip: int) -> None:
+        self.layer.send(build_packet(
+            Magic.TFNC, FIND_TEACHER, encode(Magic.TFNC, teacherIp=self._ip)),
+            self._peer_target(rival_ip))
+
+    # -- TransactionHandler -------------------------------------------------
+    def on_receive(self, packet: Packet, source: tuple[str, int]) -> None:
+        if packet.magic == Magic.KACA:
+            body = decode(Magic.KACA, packet.payload)
+            self.send_answer_accessible(body["studentIp"])
+        elif packet.magic == Magic.PANC:
+            body = decode(Magic.PANC, packet.payload)
+            # 0x10005766: ignore only when both the channel and the address
+            # match, i.e. our own broadcast echoed back by the stack.
+            if body["channel"] == self.channel and body["teacherIp"] == self._ip:
+                return
+            # Rival teacher on our channel: chase it off, then re-apply.
+            self.send_fight_channel(body["teacherIp"])
+            self.layer.timers.cancel(self, TOKEN_APPLY)
+            self.channel = (self.channel + 1) % CHANNEL_MODULUS
+            self._apply_started = time.monotonic()
+            self.send_apply_channel()
+            self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
+
+    def on_timeout(self, token: int, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if token == TOKEN_APPLY:
+            if (now - self._apply_started) * 1000 > APPLY_DEADLINE_MS:
+                self.send_announce_channel()
+                self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self,
+                                           TOKEN_ANNOUNCE)
+                return
+            self.send_apply_channel()
+            self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
+        elif token == TOKEN_ANNOUNCE:
+            if self.auto_connect:
+                self.send_announce_auto_connect()
+            else:
+                self.send_announce_channel()
+            self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ANNOUNCE)
+        elif token == TOKEN_ONLY_ONE:
+            self.send_announce_only_one()
+            self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ONLY_ONE)
