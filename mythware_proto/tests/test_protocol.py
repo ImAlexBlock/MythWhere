@@ -540,21 +540,22 @@ def test_default_discovery_target_is_the_multicast_group():
                                           GLOBAL_BROADCAST)
     from mythware_proto.endpoints import BROADCAST
 
-    assert socket.inet_ntoa(struct.pack("<I", DEFAULT_ADDRESS_RAW)) == DEFAULT_GROUP
+    # The literal comes from the disassembly of sub_5160F0, not from the
+    # constant under test, so this fails if either drifts.
+    assert socket.inet_ntoa(struct.pack("<I", DEFAULT_ADDRESS_RAW)) == "224.50.50.42"
     assert DEFAULT_GROUP == "224.50.50.42"
-    assert BROADCAST == (DEFAULT_GROUP, 4705)
+    assert BROADCAST == ("224.50.50.42", 4705)
     assert BROADCAST[0] != GLOBAL_BROADCAST
 
 
 @requires_feature_dat
 def test_feature_dat_group_matches_the_hardcoded_fallback():
     # The shipped Feature.dat must agree with sub_5160F0's fallback constant.
-    from mythware_proto.constants import DEFAULT_ADDRESS_RAW
-
     from mythware_proto.config import parse_feature_dat
 
     f = parse_feature_dat(FEATURE_PATH)
-    assert f.require("ComlayerAddress") == DEFAULT_ADDRESS_RAW
+    # Literal from sub_5160F0: inet_addr("224.50.50.42") == 0x2A3232E0.
+    assert f.require("ComlayerAddress") == 0x2A3232E0
     assert f.require("ComlayerPort") == 4705
 
 
