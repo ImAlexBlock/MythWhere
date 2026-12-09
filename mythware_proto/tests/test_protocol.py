@@ -569,3 +569,32 @@ def test_feature_dat_encrypts_any_entry_count(count):
     blob = feature.to_bytes()
     assert len(blob) % 8 == 0
     assert FeatureFile.from_bytes(blob).entries == feature.entries
+
+
+def test_teacher_exit_reply_leads_with_the_responders_address():
+    # CTeacherExitPacketHandler::ProcessPacket @0x10001040 writes
+    # GetIpAddress() at +28 and the matched client id at +32/+36.
+    payload = encode(Magic.TRXT, senderIp=0x0A000002, clientId=(0x11223344, 0x5566))
+    assert len(payload) == 10
+    assert struct.unpack_from("<I", payload, 0)[0] == 0x0A000002
+    assert struct.unpack_from("<IH", payload, 4) == (0x11223344, 0x5566)
+    assert decode(Magic.TRXT, payload)["senderIp"] == 0x0A000002
+
+
+def test_thumbnail_ack_covers_all_three_native_forms():
+    # 0x10003f30 answers a DENT in one of three shapes.
+    listed = encode(Magic.SRNT, sequence=5, blocks=[1, 4])
+    assert len(listed) == 14 + 2 * 2
+    assert decode(Magic.SRNT, listed) == {
+        "sequence": 5, "status": 0, "blockCount": 2, "blocks": [1, 4]}
+
+    complete = encode(Magic.SRNT, sequence=5, status=1)
+    assert len(complete) == 14
+    assert struct.unpack_from("<3I", complete, 0) == (5, 1, 0)
+    assert decode(Magic.SRNT, complete)["blocks"] == []
+
+    stale = encode(Magic.SRNT, sequence=5, stale=True)
+    assert len(stale) == 14
+    assert struct.unpack_from("<Ii", stale, 4) == (0, -1)
+    # -1 must not be read as 4294967295 entries.
+    assert decode(Magic.SRNT, stale)["blockCount"] == -1

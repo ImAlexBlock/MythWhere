@@ -265,7 +265,7 @@ TRNR   +0 result  +4 nameLength  +8 name(32 wchar)            72B
 QRNR   +0 clientId(6)  +6 sequence  +10 name(32 wchar)        74B
 TRMN   +0 clientId(6)  +6 result                              10B
 FNXT   +0 teacherIp  +4 count  +8 count×clientId(6)           声明 6n+14
-TRXT   +0 peerIp  +4 clientId(6)                              10B
+TRXT   +0 senderIp  +4 clientId(6)                            10B
 ```
 
 **Command**
@@ -298,8 +298,10 @@ TSCF   +0 senderIp  +4 state  +8 clientState  +12 fileCount
 **Thumbnail**
 
 ```
-SRNT   +0 sequence  +4 reserved(=0)  +8 blockCount  +12 u16[blockCount]
-       声明 14+2n，实际写 12+2n
+SRNT   +0 sequence  +4 status  +8 blockCount  +12 u16[blockCount]
+       三种形态：+4=0 且 +8=n>0  → 缺块表，声明 14+2n（写 12+2n）
+                 +4=1 且 +8=0    → 全部收齐，声明 14
+                 +4=0 且 +8=-1   → DENT 序号不匹配，声明 14
 LPNT   +0 context1  +4 context3  +8 context5  +12 context6  +16 context4
        （tagTNAIL_CONTEXT 的 +1/+3/+5/+6/+4 字段）                20B
 LANT   +0 sequence  +4 frameNumber  +8 totalSize  +12 offset(=idx<<10)
@@ -571,7 +573,7 @@ TFNC: 已定频道(this+12) 或 payload+0 == 本机 IP → 忽略
 
 ### 5.6 会话结束
 
-`CTeacherExitTransacation::SendExitPacket` 把成员列表按 **100 个一批**打包成 `FNXT{teacherIp, count, clientIds}`。接收方 `CTeacherExitPacketHandler::ProcessPacket`（`0x10001040`）在 `count` 个 ClientId 里 `memcmp` 自己的 6 字节 ID，命中则回 `TRXT{peerIp, clientId}` 并上报退出事件。
+`CTeacherExitTransacation::SendExitPacket` 把成员列表按 **100 个一批**打包成 `FNXT{teacherIp, count, clientIds}`。接收方 `CTeacherExitPacketHandler::ProcessPacket`（`0x10001040`）在 `count` 个 ClientId 里 `memcmp` 自己的 6 字节 ID，命中则回 `TRXT{senderIp, clientId}`（`+0` 是**应答方自己的地址**，`+4` 是命中的那个 clientId）并上报退出事件。
 
 ### 5.7 数据块传输（`KCLB` / `TRKB`）
 

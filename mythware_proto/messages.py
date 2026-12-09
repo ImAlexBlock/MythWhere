@@ -189,9 +189,11 @@ _spec(Magic.FNXT, "TeacherExit", [
 ], pad=6, note="SendExitPacketInternal @0x10008b90; declared = 14+6*n")
 
 _spec(Magic.TRXT, "TeacherExitRet", [
-    F("peerIp", "u32", 0),
-    F("clientId", "clientid", 4),
-], length=10, note="CTeacherExitPacketHandler::ProcessPacket @0x10001040")
+    F("senderIp", "u32", 0, "layer->GetIpAddress(); the responder's own address"),
+    F("clientId", "clientid", 4, "this+12 / this+16, the client that exited"),
+], length=10,
+      note="CTeacherExitPacketHandler::ProcessPacket @0x10001040: "
+           "*(u32*)(v15+28)=GetIpAddress(), *(u32*)(v15+32)=this+3, *(u16*)(v15+36)=*(u16*)(this+8)")
 
 # ---------------------------------------------------------------------------
 # Command  (CCommandTransaction / CQuizCommandTransaction / CLiteCommand)
@@ -266,12 +268,18 @@ _spec(Magic.TSCF, "CollectState", [
 # Thumbnail  (CThumbnailTransaction / CPassiveThumbnailTransaction)
 # ---------------------------------------------------------------------------
 
+#: ``+4`` selects the SRNT form; see `_encode_thumbnail_ack`.
+SRNT_MISSING = 0   # +4=0, +8=count, u16 array from +12   (declared 14+2n)
+SRNT_COMPLETE = 1  # +4=1, +8=0, no array                  (declared 14)
+SRNT_STALE = 0     # +4=0, +8=-1, no array                 (declared 14)
+
 _spec(Magic.SRNT, "ThumbnailAck", [
     F("sequence", "u32", 0),
-    F("reserved", "u32", 4, "always 0"),
-    F("blockCount", "u32", 8, "running index in the builder"),
+    F("status", "u32", 4, "0 = missing-block list, 1 = everything received"),
+    F("blockCount", "i32", 8, "count, or -1 when the sequence did not match"),
     F("blocks", "u16[]:blockCount", 12, "indexes of blocks still missing"),
-], pad=2, note="CThumbnailTransaction::OnReceiveComplete @0x10003f30; declared=14+2*n",
+], note="CThumbnailTransaction::OnReceiveComplete @0x10003f30; three forms, "
+        "declared 14+2n for a list and 14 for the two empty ones",
       custom="thumbnail_ack")
 
 _spec(Magic.LPNT, "PolicyRequest", [
@@ -874,13 +882,23 @@ def _decode_quiz_data_ret(payload: bytes) -> dict[str, object]:
 def _encode_thumbnail_ack(v: dict[str, object]) -> bytes:
     """CThumbnailTransaction::OnReceiveComplete @0x10003f30.
 
-    The receiver answers a DENT with the indexes of blocks it has not yet
-    received; ``v18[9]`` doubles as the running index, so the dword at
-    payload+8 is the count and the u16 array starts at payload+12.
+    The receiver answers a DENT in one of three forms:
+
+    * the DENT sequence did not match -> ``+4=0, +8=-1``, no array (14 bytes)
+    * every block arrived            -> ``+4=1, +8=0``,  no array (14 bytes)
+    * some blocks are missing        -> ``+4=0, +8=n``, u16 array at +12
+
+    The builder sizes the list form as ``14 + 2*n``; the native code writes
+    ``12 + 2*n`` and leaves the last dword's high half unwritten, so the
+    encoder zero-pads one u16 to match the declared length.
     """
     blocks = [int(b) & 0xFFFF for b in (v.get("blocks") or ())]
+    status = int(v.get("status", SRNT_MISSING))
+    if status == SRNT_COMPLETE:
+        return struct.pack("<IIIH", int(v["sequence"]), 1, 0, 0)[:14]
+    count = int(v.get("blockCount", -1 if not blocks and v.get("stale") else len(blocks)))
     w = Writer()
-    w.u32(int(v["sequence"])).u32(0).u32(len(blocks))
+    w.u32(int(v["sequence"])).u32(status).i32(count)
     for b in blocks:
         w.u16(b)
     w.u16(0)  # declared 14+2*n, written 12+2*n
@@ -889,10 +907,11 @@ def _encode_thumbnail_ack(v: dict[str, object]) -> bytes:
 
 def _decode_thumbnail_ack(payload: bytes) -> dict[str, object]:
     r = Reader(payload)
-    out = {"sequence": r.u32(), "reserved": r.u32()}
-    count = r.u32()
+    out: dict[str, object] = {"sequence": r.u32(), "status": r.u32()}
+    count = struct.unpack("<i", r.take(4))[0]
     out["blockCount"] = count
-    out["blocks"] = [r.u16() for _ in range(count)]
+    # -1 means "the sequence did not match": there is no array to read.
+    out["blocks"] = [r.u16() for _ in range(count)] if count > 0 else []
     return out
 
 
