@@ -542,9 +542,17 @@ switch magic:
 
 注意两处容易读错的地方：`NANC`/`CANC` 的**频道号是 `+0` 那个 dword 的最低字节**，`+4` 是教师地址；`WACA` 的 `+4` 是教师的频道号。
 
+重复通告一个**尚未被批准**的频道（`record+12 == 0`）会再次 `SendAskAccessible`（`0x10006bb0`），这是 KACA 丢失后的重试路径。
+
 `InsertChannel`（`0x10006e00`）为每个新频道 `malloc(0x58)`：`+0` 存通告里的教师 IP、`+4` 存 `payload+2 & 1`（locked）、`+8` 存 `GetTickCount()`、`+16` 起拷贝教师名。频道号只作 map 的 key，不进结构体。
 
-`CheckChannelLastAnnounceTime` 每秒扫描频道表，超过 `*(this+15)` 秒未通告的频道上报超时事件。
+`CheckChannelLastAnnounceTime`（`0x10006980`）由 `Startup` 注册的 1000 ms 定时器驱动，`OnTimeout(0)` 处理完再自行重排。判据是**硬编码的 10 秒**：
+
+```c
+if (GetTickCount() - *(u32*)(record + 8) > 0x2710)   // 10000 ms
+```
+
+注意不是 `this+15`——那是通告间隔位掩码（`Startup` 的 `a10`）。过期频道被 `free` 并上报一个 76 字节的失效事件（`0x80000008`）。
 
 ### 5.4 教师侧应答（`CFindTeacherTransaction::OnReceiveComplete` @ `0x100056f0`）
 

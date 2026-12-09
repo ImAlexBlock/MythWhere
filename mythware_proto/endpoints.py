@@ -20,6 +20,7 @@ These are faithful ports of the two native transactions:
 
 from __future__ import annotations
 
+import random
 import struct
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,11 @@ CHANNEL_MODULUS = 100
 TOKEN_APPLY = 0
 TOKEN_ANNOUNCE = 1
 TOKEN_ONLY_ONE = 2
+TOKEN_SCAN = 0  # the passive side reuses token 0 for its 1 s scan
+
+#: ``0x10006980``: hard-coded 10 s staleness threshold, scanned once a second.
+CHANNEL_EXPIRY_MS = 10_000
+CHANNEL_SCAN_MS = 1_000
 
 
 def _ip_to_u32(ip: str) -> int:
@@ -83,6 +89,8 @@ class StudentEndpoint:
 
     def __post_init__(self) -> None:
         self.layer.transactions.register(self)
+        # 0x10006180: RegisterTimeout(1000, 0) drives the channel-expiry scan.
+        self.layer.timers.schedule(CHANNEL_SCAN_MS / 1000, self, TOKEN_SCAN)
 
     # -- TransactionHandler -------------------------------------------------
     transaction = FIND_TEACHER
@@ -111,8 +119,9 @@ class StudentEndpoint:
             self.rejected.append((body["teacherIp"], body["reason"], body["value"]))
 
     def on_timeout(self, token: int) -> None:
-        # The passive side has a single 1000 ms channel-expiry scan.
+        # 0x10006980 re-arms itself: the scan runs every second, forever.
         self.expire()
+        self.layer.timers.schedule(CHANNEL_SCAN_MS / 1000, self, TOKEN_SCAN)
 
     def _teacher_target(self, teacher_ip: int) -> tuple[str, int]:
         return self.layer.target(_u32_to_ip(teacher_ip))
@@ -137,10 +146,21 @@ class StudentEndpoint:
                 self._teacher_target(record.teacher_ip))
         else:
             record.last_announce = now
+            # 0x10006bb0: a repeat announce for a channel that has not been
+            # granted yet makes the student ask again.
+            if not record.arrived:
+                self.layer.send(build_packet(
+                    Magic.KACA, FIND_TEACHER,
+                    encode(Magic.KACA, studentIp=_ip_to_u32(self.local_ip))),
+                    self._teacher_target(record.teacher_ip))
 
     def expire(self, timeout_s: float | None = None) -> list[int]:
-        """Drop channels that stopped announcing; returns their numbers."""
-        limit = timeout_s if timeout_s is not None else 5.0
+        """Drop channels that stopped announcing; returns their numbers.
+
+        ``0x10006980`` compares ``GetTickCount() - record+8 > 0x2710``, i.e. a
+        hard-coded 10 s threshold -- not the ``this+15`` announce interval.
+        """
+        limit = timeout_s if timeout_s is not None else CHANNEL_EXPIRY_MS / 1000
         now = time.monotonic()
         stale = [ch for ch, rec in self.channels.items()
                  if now - rec.last_announce > limit]
@@ -182,12 +202,16 @@ class TeacherEndpoint:
         now = time.monotonic() if now is None else now
         self._apply_started = now
         if self.auto_connect:
+            # 0x10004f80 sets this+12 = 1 before the first announce, so an
+            # auto-connect teacher answers KACA from the start.
+            self._decided = True
             self.send_announce_only_one()
             self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ONLY_ONE)
             self.send_announce_auto_connect()
             self.layer.timers.schedule(ANNOUNCE_REPEAT_MS / 1000, self, TOKEN_ANNOUNCE)
         else:
-            self.channel = int(now * 1000) % CHANNEL_MODULUS
+            self.channel = (random.randrange(CHANNEL_MODULUS)
+                            + int(now * 1000)) % CHANNEL_MODULUS
             self.send_apply_channel()
             self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
 
@@ -282,7 +306,10 @@ class TeacherEndpoint:
     def _restart_apply(self) -> None:
         """Cancel the apply timer, pick a new channel and re-broadcast PANC."""
         self.layer.timers.cancel(self, TOKEN_APPLY)
-        self.channel = (self.channel + 1) % CHANNEL_MODULUS
+        # 0x100056f0 uses (rand() + GetTickCount()) % 100, not an increment, so
+        # two teachers do not lock-step onto the same channel sequence.
+        self.channel = (random.randrange(CHANNEL_MODULUS)
+                        + int(time.monotonic() * 1000)) % CHANNEL_MODULUS
         self._apply_started = time.monotonic()
         self.send_apply_channel()
         self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)

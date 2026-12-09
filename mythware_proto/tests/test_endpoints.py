@@ -308,3 +308,68 @@ def test_teacher_reports_nctc_without_dropping_the_channel():
     assert len(teacher.cancelled) == 1
     assert teacher.cancelled[0][1] == _u32("10.0.0.2")
     assert teacher.channel == channel
+
+
+def test_auto_connect_teacher_answers_kaca_immediately():
+    # 0x10004f80 sets this+12 = 1 in the auto-connect branch before the first
+    # announce, so the KACA gate is open from the start.
+    layer = CommunicationLayer(local_ip="10.0.0.1", drop_self_sourced=False)
+    sink: list = []
+    layer.attach_sink(lambda frame, target: sink.append((frame, target)))
+    teacher = TeacherEndpoint(layer, "10.0.0.1", "Mr. T", auto_connect=True)
+    teacher.start(now=0.0)
+    assert teacher._decided is True
+
+    sink.clear()
+    layer.feed(build_packet(Magic.KACA, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.KACA, studentIp=_u32("10.0.0.2"))),
+               ("10.0.0.2", 4705))
+    assert _sent_names(layer, sink) == ["WACA"]
+
+
+def test_student_arms_a_repeating_expiry_scan():
+    # 0x10006180 registers a 1000 ms timer whose handler re-arms itself.
+    layer = CommunicationLayer(local_ip="10.0.0.2", drop_self_sourced=False)
+    layer.attach_sink(lambda frame, target: None)
+    student = StudentEndpoint(layer, "10.0.0.2")
+    assert len(layer.timers) == 1
+
+    layer.feed(build_packet(Magic.NANC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.NANC, channel=4,
+                                   teacherIp=_u32("10.0.0.1"),
+                                   teacherName="Mr. T", members=[])),
+               ("10.0.0.1", 4705))
+    assert list(student.channels) == [4]
+
+    # A scan 11 s later drops the channel, and re-arms itself.
+    student.expire(timeout_s=0.0)
+    assert student.channels == {}
+    before = len(layer.timers)
+    student.on_timeout(0)
+    assert len(layer.timers) == before + 1  # the scan re-armed itself
+
+
+def test_student_reasks_while_a_channel_is_unanswered():
+    # 0x10006bb0: a repeat announce for a not-yet-granted channel re-sends KACA.
+    layer = CommunicationLayer(local_ip="10.0.0.2", drop_self_sourced=False)
+    sink: list = []
+    layer.attach_sink(lambda frame, target: sink.append((frame, target)))
+    student = StudentEndpoint(layer, "10.0.0.2")
+
+    announce = build_packet(Magic.NANC, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.NANC, channel=4,
+                                   teacherIp=_u32("10.0.0.1"),
+                                   teacherName="Mr. T", members=[]))
+    layer.feed(announce, ("10.0.0.1", 4705))
+    assert _sent_names(layer, sink) == ["KACA"]
+
+    layer.feed(announce, ("10.0.0.1", 4705))
+    assert _sent_names(layer, sink) == ["KACA", "KACA"]  # asked again
+
+    # Once granted, repeats stay quiet.
+    layer.feed(build_packet(Magic.WACA, TransactionGuid.FIND_TEACHER,
+                            encode(Magic.WACA, teacherIp=_u32("10.0.0.1"),
+                                   channel=4)), ("10.0.0.1", 4705))
+    sink.clear()
+    layer.feed(announce, ("10.0.0.1", 4705))
+    assert sink == []
