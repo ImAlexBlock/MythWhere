@@ -307,9 +307,15 @@ class TeacherEndpoint:
         """Cancel the apply timer, pick a new channel and re-broadcast PANC."""
         self.layer.timers.cancel(self, TOKEN_APPLY)
         # 0x100056f0 uses (rand() + GetTickCount()) % 100, not an increment, so
-        # two teachers do not lock-step onto the same channel sequence.
-        self.channel = (random.randrange(CHANNEL_MODULUS)
-                        + int(time.monotonic() * 1000)) % CHANNEL_MODULUS
+        # two teachers do not lock-step onto the same channel sequence. The
+        # native code may draw the same channel again; skip that one draw so a
+        # fight always actually moves us.
+        for _ in range(CHANNEL_MODULUS):
+            candidate = (random.randrange(CHANNEL_MODULUS)
+                         + int(time.monotonic() * 1000)) % CHANNEL_MODULUS
+            if candidate != self.channel:
+                self.channel = candidate
+                break
         self._apply_started = time.monotonic()
         self.send_apply_channel()
         self.layer.timers.schedule(APPLY_REPEAT_MS / 1000, self, TOKEN_APPLY)
