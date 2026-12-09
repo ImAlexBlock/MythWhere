@@ -154,9 +154,9 @@ if (len >= 0x1C && *(u32*)pkt == 0x424C434B /*KCLB*/
 | magic | 值 | 字段数 | 载荷长度 | 自定义编解码 |
 |---|---|---|---|---|
 | `PANC` | `0x434e4150` | 2 | 8 | |
-| `NANC` | `0x434e414e` | 6 | 变长 | `announce_channel` |
+| `NANC` | `0x434e414e` | 8 | 变长 | `announce_channel` |
 | `OONC` | `0x434e4f4f` | 4 | 16 | |
-| `CANC` | `0x434e4143` | 5 | 84 | `announce_auto_connect` |
+| `CANC` | `0x434e4143` | 8 | 84 | `announce_auto_connect` |
 | `KACA` | `0x4143414b` | 1 | 4 | |
 | `WACA` | `0x41434157` | 2 | 8 | |
 | `TFNC` | `0x434e4654` | 1 | 4 | |
@@ -392,7 +392,7 @@ TECC   +0 peerIp                                                      4B
 +12 param12     StartSendBlock 的 a4，原样存入 this+6
 +16 totalSize   ProcessBlock 由此推出 blockCount = (totalSize+1023)>>10
 +20 blockIndex  （仅 data）
-+24 sequence    每轮发送递增一次；sync/stop 也会写
++24 sequence    this+11，每轮发送递增；data 与 sync 都写（sync 靠它回传 echo），stop 不写且接收端不读
 +28 dataLength  （仅 data）
 +32 data        （仅 data）      声明 len+33
 ```
@@ -536,13 +536,15 @@ switch magic:
           HasChannel(flags & 0xFF) ? UpdateChannelLastAnnounce()
                                    : InsertChannel(); SendAskAccessible()
   CANC: if autoConnect: 同上（channel 同样取 flags 的字节 0）
-  WACA: 仅当频道存在且尚未上报过时 ReportChannelArriveEvent(record.name, record.teacherIp, payload+4)
+  WACA: 仅当映射表非空且首个记录的 +12 == 0 时置 1 并 ReportChannelArriveEvent(record.name, record.teacherIp, payload+4)
   TQNC: DeleteChannel(payload+0)
   JRTC: ReportChannelRejectEvent(payload+0, payload+4, payload+8)——只上报，不删频道
   JRTC: ReportChannelRejectEvent(payload+0, payload+4, payload+8)
 ```
 
 注意两处容易读错的地方：`NANC`/`CANC` 的**频道号是 `+0` 那个 dword 的最低字节**，`+4` 是教师地址；`WACA` 的 `+4` 是教师的频道号。
+
+**实现与原生的一处有意偏离**：`0x10006520` 处理 `WACA` 时并不按 `payload+4` 去频道表里查找，而是直接取 `sub_1001B560() + 4`——映射表**首个**元素——的 `+12` 标志与 `+0` 频道号，`payload+4` 只作为事件参数透传。单频道时两者等价；多频道并发发现时，原生会把到达事件记到错误的频道上。移植版按 `payload+4` 匹配频道（`endpoints.py`），这是修正而非等价。
 
 重复通告一个**尚未被批准**的频道（`record+12 == 0`）会再次 `SendAskAccessible`（`0x10006bb0`），这是 KACA 丢失后的重试路径。
 
@@ -714,7 +716,7 @@ key = LE32(k1 ^ k3) || LE32(k0 ^ k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 ```
 $ .venv/bin/python -m pytest mythware_proto/tests -q
-73 passed
+75 passed
 $ .venv/bin/python -m mythware_proto.demo both 3
 [teacher] channel=41
 [student] channels=[41] arrived=[(16777343, 41)]

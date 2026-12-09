@@ -8,6 +8,7 @@ ones documented in PROTOCOL.md.
 from __future__ import annotations
 
 import os
+import re
 import struct
 import uuid
 
@@ -660,3 +661,21 @@ def test_block_ret_caps_the_bitmap_at_the_native_stack_buffer():
     # A receiver that trusts a larger count would over-read the stack buffer.
     with pytest.raises(ProtocolError, match="exceeds the 256-entry buffer"):
         decode(Magic.TRKB, b"\0" * 12 + (999).to_bytes(4, "little") + b"\0" * 16)
+
+
+def test_spec_table_field_counts_match_the_decoders():
+    # PROTOCOL.md 3.2 lists a field count per message; the packed announces
+    # decode to more keys than the declarative table has fields.
+    doc = open("PROTOCOL.md", encoding="utf-8").read()
+    section = doc[doc.index("### 3.2 报文总表"):]
+    checked = 0
+    for line in section.splitlines():
+        match = re.match(r"\| `([A-Z]{4})` \| `0x([0-9a-f]+)` \| (\d+) \|", line)
+        if not match:
+            continue
+        name, count = match.group(1), int(match.group(3))
+        spec = next(s for s in MESSAGE_SPECS.values() if s.magic.name == name)
+        decoded = decode(spec.magic, encode(spec.magic, **_sample(spec)))
+        assert len(decoded) == count, f"{name}: doc says {count}, decoder gives {len(decoded)}"
+        checked += 1
+    assert checked >= 70
