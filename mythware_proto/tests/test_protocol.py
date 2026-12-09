@@ -81,7 +81,7 @@ def test_feature_dat_decrypts_to_known_entries():
     assert feature.require("ComlayerAddress") == 0x2A3232E0
     assert feature.require("UninstIdCount") == 1
     assert feature.require("TrailDays") == 30
-    # 34 switches + the three Comlayer/Uninst/Trail entries above.
+    # 30 switches + ComlayerAddress/ComlayerPort/UninstIdCount/UninstId0/TrailDays.
     assert sum(1 for k in feature.entries if k.startswith("Enable_")) == 30
 
 
@@ -152,6 +152,9 @@ def test_every_spec_roundtrips_its_sample():
         for key, want in values.items():
             if key not in decoded or key in _PACKED:
                 continue
+            if key == "channel" and spec.custom in (
+                    "announce_channel", "announce_auto_connect"):
+                continue  # packed into the flags dword for these two only
             got = decoded[key]
             if isinstance(want, list) and want and isinstance(want[0], tuple):
                 assert [(c.value, c.sub) for c in got] == want, f"{spec.name}.{key}"
@@ -161,9 +164,10 @@ def test_every_spec_roundtrips_its_sample():
                 assert got == want, f"{spec.name}.{key}"
 
 
-#: Fields whose value is packed into another field, so they cannot round-trip
-#: independently: the encoder derives them and the decoder recovers them.
-_PACKED = {"flags", "locked", "nameChars", "memberCount", "reserved", "channel"}
+#: Names the NANC/CANC custom codecs derive from a single flags dword, so they
+#: never appear in the decoded mapping. ``channel`` is only packed for those two
+#: messages; everywhere else it is an ordinary u32 and must round-trip.
+_PACKED = {"flags", "locked", "nameChars", "memberCount"}
 
 
 def _sample(spec):

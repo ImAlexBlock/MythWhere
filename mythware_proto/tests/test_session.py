@@ -13,7 +13,10 @@ The transaction GUIDs are the ones `StudentMain.exe` loads from `.data`.
 
 from __future__ import annotations
 
+import os
 import uuid
+
+import pytest
 
 from mythware_proto import (
     CommunicationLayer,
@@ -160,19 +163,29 @@ def test_teacher_exit_reaches_only_the_listed_client():
     assert exits == [0x0A000001]
 
 
+#: GUID addresses inside StudentMain.exe's .data, from sub_4434A0's arguments.
+GUID_SITES = {
+    "APPLICATION": 0x56CE58,
+    "WEBSITE": 0x56CE68,
+    "FIND_TEACHER": 0x56CDF8,
+    "NAME": 0x56CE08,
+    "THUMBNAIL": 0x56CDE8,
+    "EXTRA": 0x56CE78,
+}
+STUDENTMAIN = "work/extracted/StudentMain.exe"
+
+
+@pytest.mark.skipif(not os.path.exists(STUDENTMAIN),
+                    reason=f"vendor binary {STUDENTMAIN} not present")
 def test_session_guid_table_matches_studentmain_data():
-    assert TransactionGuid.FIND_TEACHER == uuid.UUID(
-        "F96A6D19-5B29-46B9-AB95-8A143ECDDC26")
-    assert TransactionGuid.NAME == uuid.UUID(
-        "92E4B166-9A3F-4A36-943A-3DA3BD976041")
-    assert TransactionGuid.THUMBNAIL == uuid.UUID(
-        "BE8D3AAA-902B-4566-908E-A29526218540")
-    assert TransactionGuid.APPLICATION == uuid.UUID(
-        "8B9A0E84-D5C6-455C-8219-A2124E933DE8")
-    assert TransactionGuid.WEBSITE == uuid.UUID(
-        "6C887804-DA45-4B8A-BBE8-3E1DFF3803EE")
-    assert TransactionGuid.EXTRA == uuid.UUID(
-        "7304FE70-97FA-4187-A98E-7BEEBE6475E0")
+    # Compare against the bytes actually stored in the binary, not against
+    # another copy of the same literal.
+    with open(STUDENTMAIN, "rb") as fh:
+        image = fh.read()
+    for name, rva in GUID_SITES.items():
+        offset = rva - 0x400000  # .data maps 1:1 for this file
+        expected = uuid.UUID(bytes_le=image[offset:offset + 16])
+        assert getattr(TransactionGuid, name) == expected, name
 
 
 def test_both_serialisation_paths_agree_on_the_version_field():
