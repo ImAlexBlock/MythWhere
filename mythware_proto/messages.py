@@ -578,6 +578,9 @@ _BLOCK_FIELDS = [
 _spec(Magic.KCLB, "Block", _BLOCK_FIELDS, pad=1,
       note="SendDataPacket @0x1000d930 / SendSyncPacket @0x1000da50 / SendStopPacket @0x1000db20; declared = len+33")
 
+#: ``Src[256]`` in CBlockRecverTransaction::SendBlockRet bounds the bitmap.
+BLOCK_RET_LIMIT = 256
+
 _spec(Magic.TRKB, "BlockRet", [
     F("echo", "u32", 0, "request's sequence; sender ignores replies with echo < its sequence"),
     F("targetIp", "u32", 4, "request's payload+8, unused by the sender"),
@@ -847,10 +850,14 @@ def _encode_block_ret(v: dict[str, object]) -> bytes:
     receiver has not accepted any block yet; declared length is ``4*n + 20``
     while only ``4*n + 16`` bytes are written.
     """
-    bitmap = list(v.get("bitmap") or ())
-    count = int(v.get("count", len(bitmap) if bitmap else -1))
-    if count >= 0 and count != len(bitmap):
-        raise ProtocolError(f"count={count} but {len(bitmap)} bitmap entries")
+    # Src[256] on the stack bounds the list; the native loop breaks at 256 and
+    # v10[10] = v2, so the count is always the truncated length. It is -1 only
+    # when the receiver has not accepted any block yet (this+9 == 0).
+    bitmap = [int(i) for i in (v.get("bitmap") or ())][:BLOCK_RET_LIMIT]
+    count = -1 if not bitmap else len(bitmap)
+    if "count" in v and int(v["count"]) != count:
+        raise ProtocolError(
+            f"BlockRet.count must be {count} for {len(bitmap)} entries")
     w = Writer()
     w.u32(int(v.get("echo", 0)))
     w.u32(int(v.get("targetIp", 0)))
@@ -867,16 +874,23 @@ def _decode_block_ret(payload: bytes) -> dict[str, object]:
     out = {"echo": r.u32(), "targetIp": r.u32(), "receivedBytes": r.u32()}
     count = struct.unpack("<i", r.take(4))[0]
     out["count"] = count
+    if count > BLOCK_RET_LIMIT:
+        raise ProtocolError(
+            f"BlockRet.count {count} exceeds the {BLOCK_RET_LIMIT}-entry buffer")
     out["bitmap"] = [r.u32() for _ in range(max(count, 0))]
     return out
 
 
 def _encode_quiz_data_ret(v: dict[str, object]) -> bytes:
     """CQuizFileRecverTransaction::SendQuizDataRetPacket @0x100107f0."""
-    bitmap = list(v.get("bitmap") or ())
-    count = int(v.get("count", len(bitmap) if bitmap else -1))
-    if count >= 0 and count != len(bitmap):
-        raise ProtocolError(f"count={count} but {len(bitmap)} bitmap entries")
+    # Src[256] on the stack bounds the list; the native loop breaks at 256 and
+    # v10[10] = v2, so the count is always the truncated length. It is -1 only
+    # when the receiver has not accepted any block yet (this+9 == 0).
+    bitmap = [int(i) for i in (v.get("bitmap") or ())][:BLOCK_RET_LIMIT]
+    count = -1 if not bitmap else len(bitmap)
+    if "count" in v and int(v["count"]) != count:
+        raise ProtocolError(
+            f"BlockRet.count must be {count} for {len(bitmap)} entries")
     w = Writer()
     w.u32(int(v.get("targetIp", 0)))
     w.pad_to(10)
@@ -895,6 +909,9 @@ def _decode_quiz_data_ret(payload: bytes) -> dict[str, object]:
     out["blockStart"] = r.u32()
     count = struct.unpack("<i", r.take(4))[0]
     out["count"] = count
+    if count > BLOCK_RET_LIMIT:
+        raise ProtocolError(
+            f"BlockRet.count {count} exceeds the {BLOCK_RET_LIMIT}-entry buffer")
     out["bitmap"] = [r.u32() for _ in range(max(count, 0))]
     return out
 

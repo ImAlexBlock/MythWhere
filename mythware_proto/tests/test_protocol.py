@@ -643,3 +643,20 @@ def test_feature_dat_roundtrips_with_a_custom_key():
     feature.entries = {"Key": 7}
     key = b"ABCDEFGH"
     assert FeatureFile.from_bytes(feature.to_bytes(key), key).entries == feature.entries
+
+
+def test_block_ret_caps_the_bitmap_at_the_native_stack_buffer():
+    # CBlockRecverTransaction::SendBlockRet keeps Src[256] on the stack and
+    # breaks at v2 >= 256; v10[10] is then that truncated count.
+    payload = encode(Magic.TRKB, echo=1, targetIp=2, receivedBytes=3,
+                     bitmap=list(range(300)))
+    decoded = decode(Magic.TRKB, payload)
+    assert decoded["count"] == 256
+    assert decoded["bitmap"] == list(range(256))
+
+    # No accepted block yet -> this+9 == 0 -> v10[10] = -1.
+    assert decode(Magic.TRKB, encode(Magic.TRKB))["count"] == -1
+
+    # A receiver that trusts a larger count would over-read the stack buffer.
+    with pytest.raises(ProtocolError, match="exceeds the 256-entry buffer"):
+        decode(Magic.TRKB, b"\0" * 12 + (999).to_bytes(4, "little") + b"\0" * 16)

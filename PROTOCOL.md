@@ -414,7 +414,9 @@ if (len >= 0x1C && *(u32*)pkt == 'KCLB'
 
 `SCKB` / `SCBQ` 的 `+0` 也是**目标地址**（`this+5`），与 `KCLB` 的 `+8` 相同，不是块号。
 
-`TRKB` / `TRBQ`：`+0 echo`（回填请求的 `sequence`）、`+4 targetIp`、`+8 receivedBytes`、`+12 count`（`-1` 表示尚未收到任何块）、`+16 count×u32` 缺失块索引。声明 `4n+20`，写 `4n+16`。
+`TRKB` / `TRBQ`：`+0 echo`（回填请求的 `sequence`）、`+4 targetIp`、`+8 receivedBytes`、`+12 count`、`+16 count×u32` 缺失块索引。声明 `4n+20`，写 `4n+16`。
+
+`count` 不是调用方给的：`Src[256]` 是栈上定长数组，填充循环在 `v2 >= 256` 时 `break`，随后 `v10[10] = v2`，所以 count 恒等于**截断后**的条目数（最多 256）。`this+9 == 0`（尚未接收任何块）时 `v10[10] = -1`。接收端若按更大的 count 遍历会越界读栈。
 
 发送端 `CBlockSenderTransaction::OnReceiveComplete`（`0x1000d710`）用 `payload+0 >= this+11`（本轮 `sequence`）过滤过期回执：
 
@@ -607,7 +609,7 @@ sequenceDiagram
 - `op=2`：立刻回 `TRKB`，并把载荷 `+24` 作为 `TRKB` 的 `+0`
 - `op=4`：不做事（只释放临界区）
 
-`blockIndex` 超出 `blockCount` 时整包被丢弃并返回 0。sync 包（`op=2`）里 `+20` 在原生代码中**从未被写入**（`v4[12]` 无赋值），属未初始化栈残留；实现按 0 编码，接收端不得依赖该字段。`TRKB` 的位图上限 256 项（`Src[256]` 栈缓冲），超过即截断（`0x1000dfd0`，本轮未逐指令复核，标记为推测）。
+`blockIndex` 超出 `blockCount` 时整包被丢弃并返回 0。sync 包（`op=2`）里 `+20` 在原生代码中**从未被写入**（`v4[12]` 无赋值），属未初始化栈残留；实现按 0 编码，接收端不得依赖该字段。`TRKB` 的位图上限 256 项（`Src[256]` 栈缓冲），`v2 >= 256` 即 `break`，超出部分截断（`0x1000dfd0` 已复核）。
 
 ---
 
