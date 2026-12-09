@@ -224,7 +224,8 @@ class CommunicationLayer:
         if version != 0x00010000 or len(datagram) < length + HEADER_SIZE:
             self._stats["dropped"] += 1
             return False
-        if self._drop_self and source[0] in (self._local_ip, "0.0.0.0", ""):
+        # 0x10002980 drops only srcIp == localIp and srcIp == 0.
+        if self._drop_self and source[0] in (self._local_ip, "0.0.0.0"):
             self._stats["dropped"] += 1
             return False
         packet = parse_packet(datagram[:HEADER_SIZE + length])
@@ -258,7 +259,8 @@ class CommunicationLayer:
     @staticmethod
     def encode(packet: Packet) -> bytes:
         """Serialise a frame exactly as the transport would put it on the wire."""
-        return build_packet(packet.magic, packet.transaction, packet.payload)
+        return build_packet(packet.magic, packet.transaction, packet.payload,
+                            packet.version)
 
     # -- timers -----------------------------------------------------------
     def tick(self, now: float | None = None) -> int:

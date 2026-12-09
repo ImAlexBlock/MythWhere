@@ -620,3 +620,22 @@ def test_custom_codec_decode_respects_the_wire_length():
     decode(Magic.CANC, payload)
     with pytest.raises(ProtocolError):
         decode(Magic.CANC, payload + b"\0")
+
+
+@pytest.mark.parametrize("entries", [
+    {"a\0b": 1}, {"\u4e2d": 1}, {"X": -1}, {"X": 2 ** 32},
+])
+def test_feature_dat_rejects_unrepresentable_entries(entries):
+    # The name field is NUL-terminated latin1 and the value is a u32; anything
+    # else used to round-trip to different data or raise a bare struct error.
+    feature = FeatureFile()
+    feature.entries = entries
+    with pytest.raises(ProtocolError):
+        feature.to_bytes()
+
+
+def test_feature_dat_roundtrips_with_a_custom_key():
+    feature = FeatureFile()
+    feature.entries = {"Key": 7}
+    key = b"ABCDEFGH"
+    assert FeatureFile.from_bytes(feature.to_bytes(key), key).entries == feature.entries

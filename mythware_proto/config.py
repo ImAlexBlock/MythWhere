@@ -14,7 +14,11 @@ The key is derived in ``sub_4134D0`` as ``k0^=k2`` and ``k1^=k3`` with the four
 constants built by ``sub_413480``:
 
     k0 = 0x4E4149F5   k1 = 0x494E4E51   k2 = 1982   k3 = 2402
-    key = LE32(k0^k2) || LE32(k1^k3) = "KNAN" || "3GNI"
+
+``sub_4134D0`` computes ``v8 = k1 ^ k3`` and ``v9 = k0 ^ k2`` and lays ``v8``
+out first, so the key is::
+
+    key = LE32(k1^k3) || LE32(k0^k2) = "3GNI" || "KNAN" = "3GNIKNAN"
 
 Verified: decrypting the shipped `Feature.dat` yields magic `PCLE`, version
 0x20004, 35 entries, and the whole file is consumed exactly.
@@ -182,14 +186,24 @@ class FeatureFile:
         except KeyError:
             raise ProtocolError(f"Feature.dat has no {name!r} entry") from None
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(self, key: bytes = DES_KEY) -> bytes:
         """Serialise and DES-encrypt back into the on-disk container."""
         head = struct.pack("<III", FEATURE_MAGIC, self.version, len(self.entries))
         body = bytearray()
         for name, value in self.entries.items():
-            raw = name.encode("latin1")
+            if "\0" in name:
+                # The name field is NUL-terminated, so an embedded NUL would be
+                # truncated on the way back and the round trip would not hold.
+                raise ProtocolError(f"entry name contains NUL: {name!r}")
+            try:
+                raw = name.encode("latin1")
+            except UnicodeEncodeError:
+                raise ProtocolError(
+                    f"entry name is not representable in latin1: {name!r}") from None
             if len(raw) >= NAME_SIZE:
                 raise ProtocolError(f"entry name too long: {name!r}")
+            if not 0 <= value <= 0xFFFFFFFF:
+                raise ProtocolError(f"entry {name!r} value out of u32 range: {value}")
             body += raw.ljust(NAME_SIZE, b"\0")
             body += struct.pack("<I", value)
         plain = head + bytes(body)
@@ -198,7 +212,7 @@ class FeatureFile:
         # 260 bytes per entry is only 8-aligned when the count is odd.
         if len(plain) % 8:
             plain += b"\0" * (8 - len(plain) % 8)
-        return encrypt_blob(plain)
+        return encrypt_blob(plain, key)
 
     @classmethod
     def from_bytes(cls, data: bytes, key: bytes = DES_KEY) -> "FeatureFile":
@@ -213,6 +227,12 @@ class FeatureFile:
         if len(plain) < need:
             raise ProtocolError(
                 f"Feature.dat truncated: {len(plain)} < {need} for {count} entries")
+        # sub_413770 rounds the file up to a whole DES block, so at most 7 bytes
+        # of padding may follow the last entry; anything more is malformed.
+        if len(plain) - need > 7:
+            raise ProtocolError(
+                f"Feature.dat has {len(plain) - need} trailing bytes after "
+                f"{count} entries")
         entries: dict[str, int] = {}
         off = 12
         for _ in range(count):

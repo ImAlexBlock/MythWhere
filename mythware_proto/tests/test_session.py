@@ -173,3 +173,11 @@ def test_session_guid_table_matches_studentmain_data():
         "6C887804-DA45-4B8A-BBE8-3E1DFF3803EE")
     assert TransactionGuid.EXTRA == uuid.UUID(
         "7304FE70-97FA-4187-A98E-7BEEBE6475E0")
+
+
+def test_both_serialisation_paths_agree_on_the_version_field():
+    # Packet.to_bytes used self.version while build_packet forced VERSION, so a
+    # non-default packet encoded to different bytes on the two paths.
+    packet = Packet(Magic.PANC, uuid.UUID(int=1), b"\x01\x02", version=0x00020000)
+    assert packet.to_bytes() == CommunicationLayer.encode(packet)
+    assert packet.to_bytes()[4:8] == b"\x00\x00\x02\x00"

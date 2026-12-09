@@ -51,10 +51,14 @@ class Packet:
 
 
 def build_packet(magic: int | Magic, transaction: uuid.UUID | str,
-                 payload: bytes = b"") -> bytes:
-    """Encode a full frame (header + payload)."""
+                 payload: bytes = b"", version: int = VERSION) -> bytes:
+    """Encode a full frame (header + payload).
+
+    ``version`` exists so this path and :meth:`Packet.to_bytes` agree; every
+    frame the native code builds uses the default 0x00010000.
+    """
     tx = transaction if isinstance(transaction, uuid.UUID) else uuid.UUID(str(transaction))
-    return _HEADER.pack(int(magic), VERSION, len(payload), tx.bytes_le) + payload
+    return _HEADER.pack(int(magic), version, len(payload), tx.bytes_le) + payload
 
 
 def parse_packet(data: bytes) -> Packet:
