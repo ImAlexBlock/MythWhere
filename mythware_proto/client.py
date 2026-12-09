@@ -263,7 +263,7 @@ class MythwareClient:
         # Frames whose owner DLL is not part of this demo still deserve a log
         # line rather than an "unmatched" counter bump.
         for magic in _PLUGIN_MAGICS:
-            self.layer.handlers.register(MagicHandler(magic, self._on_plugin_magic))
+            self.layer.handlers.register(MagicHandler(magic, self._on_magic))
         self._frame = load_frame(cfg.preview, self.log)
 
         self.log.info(f"listening on {cfg.ip}:{cfg.port}")
@@ -277,9 +277,12 @@ class MythwareClient:
         return self._frame
 
     def _on_magic(self, packet: Packet, source: tuple[str, int]) -> None:
-        """Dispatch a packet-handler frame (no transaction GUID)."""
-        self.log.frame(packet, source)
-        self._report(packet, source, from_handler=True)
+        """Packet-handler hook; reporting happens once, in :meth:`_handle`.
+
+        Registering a handler is what stops ``sub_10002180`` from counting the
+        frame as unmatched, but the actual logging is centralised so a frame
+        cannot be reported twice.
+        """
 
     def _read_loop(self) -> None:
         assert self.transport is not None and self.layer is not None
@@ -306,23 +309,21 @@ class MythwareClient:
             packet = parse_packet(datagram[:28 + length])
         except ProtocolError:
             packet = None
-        if packet is not None and packet.magic not in _HANDLER_MAGICS:
-            # Handler-dispatched frames are reported from _on_magic instead.
+        if packet is not None:
             self.log.frame(packet, source)
             self._report(packet, source)
 
     # -- reporting ----------------------------------------------------------
-    def _report(self, packet: Packet, source: tuple[str, int],
-                from_handler: bool = False) -> None:
-        assert self.student is not None
+    def _report(self, packet: Packet, source: tuple[str, int]) -> None:
+        """Turn one dispatched frame into one log line."""
         handler = _REPORTERS.get(packet.magic)
         if handler is not None:
             handler(self, packet, source)
             return
-        if packet.magic == Magic.KACA or packet.magic == Magic.PANC:
-            return
-        if packet.magic in (Magic.LANT, Magic.DENT, Magic.TRNT, Magic.SRNT):
+        if packet.magic in _SELF_MAGICS:
             return  # our own upload echoing back in a loopback test
+        if packet.magic in _PLUGIN_MAGICS:
+            self._log_plugin_frame(packet, source)
 
     # -- discovery ----------------------------------------------------------
     def _on_waca(self, packet: Packet, source) -> None:
@@ -413,23 +414,16 @@ class MythwareClient:
                        f"{body['targetName']!r}")
 
     # -- plugin-dispatched frames -------------------------------------------
-    def _on_plugin_magic(self, packet: Packet, source) -> None:
-        """Frames the shipped plugin DLLs own, not StudentMain.
-
-        Called from the packet-handler table, after :meth:`_on_magic` has
-        already run :meth:`_report`.
+    def _log_plugin_frame(self, packet: Packet, source) -> None:
+        """Log a frame owned by one of the shipped plugin DLLs.
 
         ``DMCP``/``ATSP`` (LibRemoteSetting), ``NMCF``/``PSCF``/``MTCF``/
         ``VECF``/``TSCF`` (LibFileCollect), ``QRMS``/``RRMS``/... (LibFileRecv)
         and the answer-sheet family are registered by their own DLLs through
         the same ``CreateCommunicationLayer`` API, so they carry a transaction
-        GUID this client does not know. Decode what the field table covers and
+        GUID this client does not model. Decode what the field table covers and
         log the rest verbatim.
         """
-        # A magic with a hand-written reporter was already handled by _report;
-        # this path exists only for the ones without one.
-        if packet.magic in _REPORTERS:
-            return
         spec = MESSAGE_SPECS.get(Magic(packet.magic))
         name = spec.name if spec else packet.name
         try:
@@ -554,6 +548,11 @@ _PLUGIN_MAGICS: tuple[int, ...] = (
     Magic.NIPQ,   # LibTestNet        ping
     Magic.TRPQ,   # LibTestNet        ping reply
 )
+
+#: Frames the client itself emits; in a loopback test they come straight back.
+_SELF_MAGICS: frozenset[int] = frozenset({
+    Magic.KACA, Magic.PANC, Magic.LANT, Magic.DENT, Magic.TRNT, Magic.SRNT,
+})
 
 _REPORTERS: dict[int, Callable] = {
     Magic.WACA: MythwareClient._on_waca,

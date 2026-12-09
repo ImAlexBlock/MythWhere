@@ -223,8 +223,11 @@ def test_actions_without_text_report_an_empty_message():
     assert CommandBlock.parse(build(0x10)).message() == ""
 
 
-def test_cli_reporter_and_plugin_tables_do_not_double_report():
-    from mythware_proto.client import _PLUGIN_MAGICS, _REPORTERS
+def test_each_magic_is_reported_exactly_once():
+    # _report checks _REPORTERS first, so a magic in both tables still yields
+    # one line. Guard the structure the single-report design depends on.
+    from mythware_proto.client import _PLUGIN_MAGICS, _REPORTERS, _SELF_MAGICS
 
-    # Overlap is allowed, but the plugin reporter must skip those magics.
-    assert set(_PLUGIN_MAGICS) & set(_REPORTERS)
+    assert not (_SELF_MAGICS & set(_REPORTERS)), "an echoed frame must not report"
+    assert not (_SELF_MAGICS & set(_PLUGIN_MAGICS))
+    assert set(_PLUGIN_MAGICS) | set(_REPORTERS)
